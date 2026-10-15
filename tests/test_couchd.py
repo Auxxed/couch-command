@@ -99,6 +99,76 @@ class Parsing(unittest.TestCase):
             self.assertFalse(couchd.private(ip), ip)
 
 
+class Watcher(unittest.TestCase):
+    """watch_input: PC -> Streamer while the PC is on the TV puts it back on the desk."""
+
+    def run_watcher(self, inputs, display=True, job=False):
+        seq = iter(inputs)
+        calls = []
+        saved = (couchd.time.sleep, couchd.tv_display_on, couchd.tv_direct_status, couchd.pc_on_tv, couchd.JOB.snapshot)
+
+        class Done(Exception):
+            pass
+
+        def status():
+            try:
+                i = next(seq)
+            except StopIteration:
+                raise Done
+            return {"online": i is not None, "input": i or ""}
+
+        couchd.time.sleep = lambda s: None
+        couchd.tv_display_on = lambda: display
+        couchd.tv_direct_status = status
+        couchd.pc_on_tv = lambda on, cfg: calls.append(on)
+        couchd.JOB.snapshot = lambda: {"running": job}
+        try:
+            with self.assertRaises(Done):
+                couchd.watch_input()
+        finally:
+            (couchd.time.sleep, couchd.tv_display_on, couchd.tv_direct_status,
+             couchd.pc_on_tv, couchd.JOB.snapshot) = saved
+        return calls
+
+    def test_pc_to_streamer_turns_off(self):
+        self.assertEqual(self.run_watcher(["HDMI_2", "HDMI_2", "HDMI_1"]), [False])
+
+    def test_streamer_to_pc_does_nothing(self):
+        self.assertEqual(self.run_watcher(["HDMI_1", "HDMI_2", "HDMI_2"]), [])
+
+    def test_tv_off_in_between_still_counts(self):
+        # A missed reading (TV busy) keeps the last known input.
+        self.assertEqual(self.run_watcher(["HDMI_2", None, "HDMI_1"]), [False])
+
+    def test_other_input_does_nothing(self):
+        self.assertEqual(self.run_watcher(["HDMI_2", "HDMI_3"]), [])
+
+    def test_idle_without_tv_display_or_during_scene(self):
+        # Never reads the TV at all, so the fake status iterator is never drained.
+        def stop_after(n):
+            count = [0]
+
+            def tick(_):
+                count[0] += 1
+                if count[0] > n:
+                    raise KeyboardInterrupt
+            return tick
+
+        for kwargs in ({"display": False}, {"job": True}):
+            saved = couchd.time.sleep
+            couchd.time.sleep = stop_after(3)
+            try:
+                saved_disp, saved_snap, saved_status = couchd.tv_display_on, couchd.JOB.snapshot, couchd.tv_direct_status
+                couchd.tv_display_on = lambda: kwargs.get("display", True)
+                couchd.JOB.snapshot = lambda: {"running": kwargs.get("job", False)}
+                couchd.tv_direct_status = lambda: self.fail("read the TV while idle")
+                with self.assertRaises(KeyboardInterrupt):
+                    couchd.watch_input()
+            finally:
+                couchd.time.sleep = saved
+                couchd.tv_display_on, couchd.JOB.snapshot, couchd.tv_direct_status = saved_disp, saved_snap, saved_status
+
+
 class Server(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

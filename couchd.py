@@ -40,6 +40,7 @@ RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
 TV_FLAG = os.path.join(RUNTIME, "tv-display-enabled")
 THEME = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"),
                      "omarchy/current/theme/colors.toml")
+TV_BRIDGE = os.path.join(HOME, ".config/omarchy/plugins/auxxed.tvremote/bridge/tv.py")
 STEAM = os.path.join(HOME, ".local/share/Steam")
 LUTRIS = os.path.join(HOME, ".local/share/lutris")
 
@@ -193,6 +194,52 @@ def set_audio(target):
     ok, out = run(["pactl", "list", "short", "sink-inputs"])
     for line in out.splitlines() if ok else []:
         run(["pactl", "move-sink-input", line.split("\t")[0], sink])
+
+
+def pc_on_tv(on, cfg):
+    """Display and sound together, like the desk keybinds."""
+    if on:
+        set_tv_display(True)
+        set_audio("tv")
+        # Enabling the output usually makes the TV jump to the PC; make sure.
+        status = tv_status()
+        if status.get("online") and status.get("input") != cfg["pc_input"]:
+            switch_input(cfg["pc_input"])
+    else:
+        set_audio("desk")
+        set_tv_display(False)
+
+
+def tv_direct_status():
+    """Ask the LG TV itself (the plugin's own status refreshes only every 30 s).
+    The TV takes any number of connections, unlike the Streamer."""
+    ok, out = run(["python3", "-I", "-S", TV_BRIDGE, "status"], timeout=6)
+    try:
+        return json.loads(out) if out else {}
+    except ValueError:
+        return {}
+
+
+def watch_input():
+    """PC on the TV and the TV goes back to the Streamer (phone, bar plugin or the
+    TV's own remote): put display and sound back on the desk."""
+    last = ""
+    while True:
+        time.sleep(3)
+        if JOB.snapshot()["running"] or not tv_display_on():
+            last = ""
+            continue
+        status = tv_direct_status()
+        current = status.get("input", "") if status.get("online") else ""
+        with _cfg_lock:
+            cfg = load_config()
+        if last == cfg["pc_input"] and current == cfg["streamer_input"]:
+            print("TV went back to the Streamer: PC off the TV", flush=True)
+            pc_on_tv(False, cfg)
+            last = ""
+            continue
+        if current:
+            last = current
 
 
 def focus_tv():
@@ -687,7 +734,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             target = {"pc": cfg["pc_input"], "streamer": cfg["streamer_input"]}.get(data.get("id"), data.get("id"))
             if not re.fullmatch(r"[A-Za-z0-9_.\-]{1,64}", str(target or "")):
                 raise ValueError("bad input")
-            return {"input": switch_input(target) and target}
+            switch_input(target)
+            if target == cfg["streamer_input"] and tv_display_on():
+                pc_on_tv(False, cfg)  # right away, not on the watcher's next look
+            return {"input": target}
         if path == "/api/tv/key":
             if data.get("key") not in KEYS:
                 raise ValueError("unknown key")
@@ -708,13 +758,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             set_tv_display(bool(data.get("tv")))
             return {"tvDisplay": tv_display_on()}
         if path == "/api/pc-on-tv":
-            # Display and sound together; the TV wakes and jumps to the PC on its own.
-            if data.get("on"):
-                set_tv_display(True)
-                set_audio("tv")
-            else:
-                set_audio("desk")
-                set_tv_display(False)
+            pc_on_tv(bool(data.get("on")), cfg)
             return {"tvDisplay": tv_display_on(), "audio": audio_target()}
         if path == "/api/audio":
             if data.get("to") not in AUDIO:
@@ -788,6 +832,7 @@ def main():
     with _cfg_lock:
         load_config()
     httpd = Server(("0.0.0.0", port), Handler)
+    threading.Thread(target=watch_input, daemon=True).start()
     print(f"Couch Command on http://0.0.0.0:{port}", flush=True)
     try:
         httpd.serve_forever()
