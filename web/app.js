@@ -152,47 +152,34 @@ function render() {
     ? `TV on · ${tv.input ? inputName(tv.input) : "—"}`
     : tv.online ? "TV screen off" : "TV off";
 
-  const chips = [];
-  if (state.tvDisplay) chips.push(["PC on TV", true]);
-  if (state.audio === "tv") chips.push(["Sound: TV", true]);
-  $("#chips").replaceChildren(...chips.map(([text, hot]) => {
-    const c = document.createElement("span");
-    c.className = hot ? "chip hot" : "chip";
-    c.textContent = text;
-    return c;
-  }));
-
   const vol = $("#vol-read");
-  vol.textContent = on ? String(tv.volume) : "–";
+  vol.textContent = on ? String(tv.volume) : "··";
+  $(".controls").classList.toggle("off", !on);
   vol.classList.toggle("muted", !!tv.muted);
 
   $$("#inputs button").forEach((b) => {
     b.classList.toggle("active", on && state.inputs[b.dataset.input] === tv.input);
   });
 
-  // Display/sound switches mirror the desk keybinds; both read live state.
+  // The switch follows the TV display, which the desk keybind also flips.
   const job = state.job || {};
   const running = !!job.running;
-  if (!toggleBusy) {
-    $("#tg-display").setAttribute("aria-pressed", String(!!state.tvDisplay));
-    $("#tg-audio").setAttribute("aria-pressed", String(state.audio === "tv"));
-  }
-  $("#tg-display").disabled = running;
-  $("#tg-audio").disabled = running;
+  const couch = !!state.tvDisplay;
+  if (!toggleBusy) $("#tg-couch").setAttribute("aria-pressed", String(couch));
+  $("#tg-couch").disabled = running;
 
   // Game Night card
   $("#progress").hidden = !running;
   $("#btn-night").disabled = running;
   $("#btn-desk").disabled = running;
+  $("#btn-desk").hidden = !couch || running;
   if (running) {
     $("#scene-title").textContent = job.name;
     $("#scene-sub").textContent = job.step + "…";
   } else {
-    $("#scene-title").textContent = state.tvDisplay ? "Game Night is on" : "Game Night";
-    $("#scene-sub").textContent = state.tvDisplay
-      ? "The PC is on the TV. Pick a game, or head back to the desk."
-      : "Wake the TV, put the PC on it and open Big Picture.";
-    $("#btn-night").textContent = state.tvDisplay ? "Big Picture" : "Start";
+    $("#scene-title").textContent = couch ? "Game Night is on" : "Game Night";
+    $("#scene-sub").textContent = couch ? "Pick a game in Games." : "TV on, PC on it, Big Picture.";
+    $("#btn-night").textContent = couch ? "Big Picture" : "Start";
     if (job.at && job.at !== lastJobAt) {
       if (lastJobAt) toast(job.error ? `${job.name} failed: ${job.error}` : `${job.name}: done`, !!job.error);
       lastJobAt = job.at;
@@ -272,10 +259,16 @@ async function flip(el, path, body) {
   }
 }
 
-$("#tg-display").addEventListener("click", (e) =>
-  flip(e.currentTarget, "/api/display", (on) => ({ tv: on })));
-$("#tg-audio").addEventListener("click", (e) =>
-  flip(e.currentTarget, "/api/audio", (on) => ({ to: on ? "tv" : "desk" })));
+$("#tg-couch").addEventListener("click", (e) =>
+  flip(e.currentTarget, "/api/pc-on-tv", (on) => ({ on })));
+
+$("#btn-type").addEventListener("click", (e) => {
+  buzz();
+  const form = $("#type-form");
+  form.hidden = !form.hidden;
+  e.currentTarget.setAttribute("aria-expanded", String(!form.hidden));
+  if (!form.hidden) $("#type-text").focus();
+});
 
 // --- Game Night --------------------------------------------------------------
 

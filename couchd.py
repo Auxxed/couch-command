@@ -707,6 +707,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/api/display":
             set_tv_display(bool(data.get("tv")))
             return {"tvDisplay": tv_display_on()}
+        if path == "/api/pc-on-tv":
+            # Display and sound together; the TV wakes and jumps to the PC on its own.
+            if data.get("on"):
+                set_tv_display(True)
+                set_audio("tv")
+            else:
+                set_audio("desk")
+                set_tv_display(False)
+            return {"tvDisplay": tv_display_on(), "audio": audio_target()}
         if path == "/api/audio":
             if data.get("to") not in AUDIO:
                 raise ValueError("audio goes to tv or desk")
@@ -751,6 +760,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+
+    def server_bind(self):
+        # HTTPServer.server_bind does a reverse-DNS getfqdn() that stalls startup ~5 s.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 def main():
