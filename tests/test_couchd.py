@@ -102,11 +102,12 @@ class Parsing(unittest.TestCase):
 class Watcher(unittest.TestCase):
     """watch_input: PC -> Streamer while the PC is on the TV puts it back on the desk."""
 
-    def run_watcher(self, inputs, display=True, job=False, start=""):
-        couchd._watch["last"] = start
+    def run_watcher(self, inputs, display=True, job=False, start="", pc_at=0.0):
+        couchd._watch.update(last=start, pc_at=pc_at)
         seq = iter(inputs)
         calls = []
-        saved = (couchd.time.sleep, couchd.tv_display_on, couchd.tv_direct_status, couchd.pc_on_tv, couchd.JOB.snapshot)
+        saved = (couchd.time.sleep, couchd.tv_display_on, couchd.tv_direct_status, couchd.pc_on_tv,
+                 couchd.JOB.snapshot, couchd.switch_input)
 
         class Done(Exception):
             pass
@@ -123,12 +124,13 @@ class Watcher(unittest.TestCase):
         couchd.tv_direct_status = status
         couchd.pc_on_tv = lambda on, cfg: calls.append(on)
         couchd.JOB.snapshot = lambda: {"running": job}
+        couchd.switch_input = lambda target: calls.append(target)
         try:
             with self.assertRaises(Done):
                 couchd.watch_input()
         finally:
             (couchd.time.sleep, couchd.tv_display_on, couchd.tv_direct_status,
-             couchd.pc_on_tv, couchd.JOB.snapshot) = saved
+             couchd.pc_on_tv, couchd.JOB.snapshot, couchd.switch_input) = saved
         return calls
 
     def test_pc_to_streamer_turns_off(self):
@@ -138,6 +140,19 @@ class Watcher(unittest.TestCase):
         # The live failure: PC on TV, then back to the Streamer before the watcher
         # ever saw the PC input. on_pc() seeds it, so the first look catches it.
         self.assertEqual(self.run_watcher(["HDMI_1"], start="HDMI_2"), [False])
+
+    def test_streamer_grabbing_tv_right_after_pc_is_undone(self):
+        # Seconds after we picked the PC, a waking Streamer claims the TV over CEC:
+        # switch back to the PC once instead of leaving the TV.
+        import time
+        calls = self.run_watcher(["HDMI_1", "HDMI_2"], start="HDMI_2", pc_at=time.monotonic())
+        self.assertEqual(calls, ["HDMI_2"])
+
+    def test_second_grab_is_a_real_switch(self):
+        # The grace is used up after one switch-back, so going to the Streamer again wins.
+        import time
+        calls = self.run_watcher(["HDMI_1", "HDMI_2", "HDMI_1"], start="HDMI_2", pc_at=time.monotonic())
+        self.assertEqual(calls, ["HDMI_2", False])
 
     def test_streamer_to_pc_does_nothing(self):
         self.assertEqual(self.run_watcher(["HDMI_1", "HDMI_2", "HDMI_2"]), [])
@@ -260,6 +275,20 @@ class Server(unittest.TestCase):
         self.assertIn("tv app SmartTube", calls)
 
         self.assertEqual(self.request("GET", "/api/apps", cookie=cookie)[1]["apps"][0]["name"], "SmartTube")
+
+    def test_pc_and_streamer_buttons(self):
+        # PC puts display + sound on the TV; Streamer takes them off (when on).
+        cookie = self.login()
+        calls = []
+        saved = couchd.pc_on_tv, couchd.tv_display_on
+        couchd.pc_on_tv = lambda on, cfg: calls.append(on)
+        couchd.tv_display_on = lambda: True
+        try:
+            self.assertEqual(self.request("POST", "/api/tv/input", {"id": "pc"}, cookie)[0], 200)
+            self.assertEqual(self.request("POST", "/api/tv/input", {"id": "streamer"}, cookie)[0], 200)
+        finally:
+            couchd.pc_on_tv, couchd.tv_display_on = saved
+        self.assertEqual(calls, [True, False])
 
     def test_new_pin_signs_everyone_out(self):
         cookie = self.login()

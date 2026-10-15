@@ -205,10 +205,15 @@ def pc_on_tv(on, cfg):
         # (not when it was on the PC moments ago). Ask the TV itself: the plugin's
         # cached input can be 30 s old.
         status = tv_direct_status()
+        if not status.get("online"):
+            # The new HDMI signal usually wakes the TV; give it a moment to join the network.
+            wait_for(lambda: tv_direct_status().get("online"), 10, 1)
+            status = tv_direct_status()
         if status.get("online") and status.get("input") != cfg["pc_input"]:
             switch_input(cfg["pc_input"])
         on_pc(cfg)
     else:
+        off_pc()
         set_audio("desk")
         set_tv_display(False)
         close_big_picture()
@@ -232,11 +237,21 @@ def tv_direct_status():
 
 # Last TV input the watcher knows about. Scenes that put the TV on the PC set it
 # right away, so a quick switch back is not missed between two looks.
-_watch = {"last": ""}
+_watch = {"last": "", "pc_at": 0.0}
+# A Streamer that was asleep wakes when picked and, seconds later, claims the TV
+# over HDMI-CEC. If that lands right after we put the TV on the PC, take it back.
+CEC_GRACE = 8
 
 
 def on_pc(cfg):
     _watch["last"] = cfg["pc_input"]
+    _watch["pc_at"] = time.monotonic()
+
+
+def off_pc():
+    """The user picked the Streamer through us; the watcher has nothing to do."""
+    _watch["last"] = ""
+    _watch["pc_at"] = 0.0
 
 
 def watch_input():
@@ -254,6 +269,14 @@ def watch_input():
         with _cfg_lock:
             cfg = load_config()
         if _watch["last"] == cfg["pc_input"] and current == cfg["streamer_input"]:
+            if time.monotonic() - _watch["pc_at"] < CEC_GRACE:
+                print("Streamer grabbed the TV right after we picked the PC: back to the PC", flush=True)
+                _watch["pc_at"] = 0.0  # only once, so a real switch still wins
+                try:
+                    switch_input(cfg["pc_input"])
+                except RuntimeError as e:
+                    print(f"could not switch back: {e}", flush=True)
+                continue
             print("TV went back to the Streamer: PC off the TV", flush=True)
             _watch["last"] = ""
             pc_on_tv(False, cfg)
@@ -552,6 +575,7 @@ def game_night(cfg, game):
 
 def back_to_desk(cfg, tv_off):
     def scene(step):
+        off_pc()
         step("Moving sound to the desk")
         set_audio("desk")
         step("Turning off the TV display")
@@ -797,6 +821,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             target = {"pc": cfg["pc_input"], "streamer": cfg["streamer_input"]}.get(data.get("id"), data.get("id"))
             if not re.fullmatch(r"[A-Za-z0-9_.\-]{1,64}", str(target or "")):
                 raise ValueError("bad input")
+            if target == cfg["pc_input"]:
+                pc_on_tv(True, cfg)  # display + sound, then makes sure the TV shows the PC
+                return {"input": target}
+            if target == cfg["streamer_input"]:
+                off_pc()
             switch_input(target)
             if target == cfg["streamer_input"] and tv_display_on():
                 pc_on_tv(False, cfg)  # right away, not on the watcher's next look
