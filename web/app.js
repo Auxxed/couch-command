@@ -170,9 +170,17 @@ function render() {
     b.classList.toggle("active", on && state.inputs[b.dataset.input] === tv.input);
   });
 
-  // Game Night card
+  // Display/sound switches mirror the desk keybinds; both read live state.
   const job = state.job || {};
   const running = !!job.running;
+  if (!toggleBusy) {
+    $("#tg-display").setAttribute("aria-pressed", String(!!state.tvDisplay));
+    $("#tg-audio").setAttribute("aria-pressed", String(state.audio === "tv"));
+  }
+  $("#tg-display").disabled = running;
+  $("#tg-audio").disabled = running;
+
+  // Game Night card
   $("#progress").hidden = !running;
   $("#btn-night").disabled = running;
   $("#btn-desk").disabled = running;
@@ -248,6 +256,26 @@ async function loadApps() {
     return b;
   }));
 }
+
+// Flip the switch right away; polling can't undo it until the PC answers.
+let toggleBusy = false;
+
+async function flip(el, path, body) {
+  const next = el.getAttribute("aria-pressed") !== "true";
+  el.setAttribute("aria-pressed", String(next));
+  toggleBusy = true;
+  try {
+    await act(path, body(next));
+  } finally {
+    toggleBusy = false;
+    refresh();
+  }
+}
+
+$("#tg-display").addEventListener("click", (e) =>
+  flip(e.currentTarget, "/api/display", (on) => ({ tv: on })));
+$("#tg-audio").addEventListener("click", (e) =>
+  flip(e.currentTarget, "/api/audio", (on) => ({ to: on ? "tv" : "desk" })));
 
 // --- Game Night --------------------------------------------------------------
 

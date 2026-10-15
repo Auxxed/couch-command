@@ -99,6 +99,17 @@ main { flex: 1; overflow-y: auto; padding: 4px 16px 24px; -webkit-overflow-scrol
 .segmented button { flex: 1; background: none; padding: 10px; border-radius: 10px; color: var(--muted); font-weight: 550; }
 .segmented button.active { background: var(--lighter-background); color: var(--foreground); }
 
+.toggles { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
+.toggle { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 12px 12px 14px; text-align: left; }
+.toggle span { display: flex; flex-direction: column; min-width: 0; }
+.toggle b { font-size: 14px; font-weight: 600; }
+.toggle small { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.toggle i { flex: none; width: 34px; height: 20px; border-radius: 99px; background: var(--lighter-background); position: relative; transition: background .15s; }
+.toggle i::after { content: ""; position: absolute; top: 3px; left: 3px; width: 14px; height: 14px; border-radius: 50%; background: var(--muted); transition: transform .15s, background .15s; }
+.toggle[aria-pressed="true"] i { background: color-mix(in srgb, var(--accent) 35%, var(--lighter-background)); }
+.toggle[aria-pressed="true"] i::after { transform: translateX(14px); background: var(--accent); }
+.toggle:disabled { opacity: .6; }
+
 .pad {
   --size: min(260px, 72vw);
   width: var(--size); height: var(--size); margin: 22px auto 0;
