@@ -1,0 +1,12 @@
+{
+  "name": "Couch Command",
+  "short_name": "Couch",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#151E26",
+  "theme_color": "#151E26",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}

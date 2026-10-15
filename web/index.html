@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <meta name="theme-color" content="#151E26">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>Couch Command</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icon.svg">
+  <link rel="stylesheet" href="/theme.css">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <!-- Sign in -->
+  <section id="login" class="screen" hidden>
+    <div class="login-card">
+      <svg class="logo" viewBox="0 0 64 64" aria-hidden="true"><use href="/icon.svg#mark"/></svg>
+      <h1>Couch Command</h1>
+      <p class="muted">Enter the PIN shown by <code>couchd.py pin</code> on the PC.</p>
+      <div class="pin-dots" id="pin-dots"><i></i><i></i><i></i><i></i></div>
+      <p class="error" id="pin-error" role="alert"></p>
+      <div class="pinpad" id="pinpad">
+        <button data-d="1">1</button><button data-d="2">2</button><button data-d="3">3</button>
+        <button data-d="4">4</button><button data-d="5">5</button><button data-d="6">6</button>
+        <button data-d="7">7</button><button data-d="8">8</button><button data-d="9">9</button>
+        <span></span><button data-d="0">0</button><button data-d="del" aria-label="Delete">⌫</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- App -->
+  <section id="app" class="screen" hidden>
+    <header class="top">
+      <div class="status" id="status">
+        <span class="dot" id="status-dot"></span>
+        <span id="status-text">Connecting…</span>
+      </div>
+      <div class="chips" id="chips"></div>
+    </header>
+
+    <main>
+      <!-- Game Night -->
+      <section class="scene" id="scene">
+        <div class="scene-text">
+          <h2 id="scene-title">Game Night</h2>
+          <p class="muted" id="scene-sub">Wake the TV, put the PC on it and open Big Picture.</p>
+        </div>
+        <div class="scene-actions">
+          <button class="primary" id="btn-night">Start</button>
+          <button class="ghost" id="btn-desk">Back to desk</button>
+        </div>
+        <div class="progress" id="progress" hidden><span></span></div>
+      </section>
+
+      <!-- Remote -->
+      <section class="tab" id="tab-remote">
+        <div class="row power-row">
+          <button class="round" data-tv="power" aria-label="Power">
+            <svg viewBox="0 0 24 24"><path d="M12 3v9M6.3 6.3a8 8 0 1 0 11.4 0"/></svg>
+          </button>
+          <div class="volume">
+            <button class="round" data-tv="down" aria-label="Volume down"><svg viewBox="0 0 24 24"><path d="M6 12h12"/></svg></button>
+            <button class="vol-read" data-tv="mute" id="vol-read" aria-label="Mute">–</button>
+            <button class="round" data-tv="up" aria-label="Volume up"><svg viewBox="0 0 24 24"><path d="M6 12h12M12 6v12"/></svg></button>
+          </div>
+        </div>
+
+        <div class="segmented" id="inputs">
+          <button data-input="streamer">Streamer</button>
+          <button data-input="pc">PC</button>
+        </div>
+
+        <div class="pad">
+          <button class="pad-up" data-key="up" aria-label="Up"><svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg></button>
+          <button class="pad-left" data-key="left" aria-label="Left"><svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></button>
+          <button class="pad-ok" data-key="ok">OK</button>
+          <button class="pad-right" data-key="right" aria-label="Right"><svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button>
+          <button class="pad-down" data-key="down" aria-label="Down"><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>
+        </div>
+
+        <div class="row keys">
+          <button data-key="back" aria-label="Back"><svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3"/></svg></button>
+          <button data-key="home" aria-label="Home"><svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v9h-5v-6H9v6H4z"/></svg></button>
+          <button data-key="playpause" aria-label="Play or pause"><svg viewBox="0 0 24 24"><path d="M6 5v14l8-7zM16 5v14M20 5v14"/></svg></button>
+          <button data-key="settings" aria-label="Settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/></svg></button>
+        </div>
+
+        <form class="type" id="type-form" autocomplete="off">
+          <input id="type-text" type="text" placeholder="Type on the TV…" maxlength="200" enterkeyhint="send">
+          <button type="submit">Send</button>
+        </form>
+
+        <h3>Apps</h3>
+        <div class="apps" id="apps"></div>
+      </section>
+
+      <!-- Games -->
+      <section class="tab" id="tab-games" hidden>
+        <input class="search" id="search" type="search" placeholder="Search games" autocomplete="off">
+        <div class="games" id="games"></div>
+      </section>
+    </main>
+
+    <nav class="tabs">
+      <button class="active" data-tab="remote">
+        <svg viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="3"/><circle cx="12" cy="8" r="2"/><path d="M10 14h4M10 17h4"/></svg>
+        Remote
+      </button>
+      <button data-tab="games">
+        <svg viewBox="0 0 24 24"><path d="M7 8h10a5 5 0 0 1 4.8 6.4l-.6 2A3 3 0 0 1 16 17l-2-2h-4l-2 2a3 3 0 0 1-5.2-.6l-.6-2A5 5 0 0 1 7 8z"/><path d="M8 11v3M6.5 12.5h3"/></svg>
+        Games
+      </button>
+    </nav>
+  </section>
+
+  <!-- Game sheet -->
+  <div class="sheet-backdrop" id="sheet" hidden>
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+      <div class="sheet-art" id="sheet-art"></div>
+      <h2 id="sheet-title"></h2>
+      <p class="muted" id="sheet-source"></p>
+      <button class="primary" id="sheet-tv">Play on the TV</button>
+      <button class="ghost" id="sheet-desk">Play at the desk</button>
+      <button class="link" id="sheet-cancel">Cancel</button>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" hidden></div>
+</body>
+</html>

@@ -1,0 +1,786 @@
+#!/usr/bin/env python3
+"""Couch Command: a phone remote for the living room. Standard library only.
+
+  couchd.py serve [--port N]   run the web server (default port 8787)
+  couchd.py pin                show the pairing PIN
+  couchd.py pin --new          new PIN; signs every phone out
+
+TV and Streamer control go through the auxxed.tvremote bar plugin
+(`omarchy-shell tv ...`), so there is one connection to each device.
+The TV as a PC display reuses the flag that ~/.config/hypr/monitors.lua reads.
+
+State lives in $XDG_STATE_HOME/couch-command/config.json.
+"""
+
+import hashlib
+import hmac
+import http.server
+import ipaddress
+import json
+import mimetypes
+import os
+import re
+import secrets
+import shutil
+import socketserver
+import sqlite3
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WEB = os.path.join(HERE, "web")
+HOME = os.path.expanduser("~")
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "couch-command")
+CONFIG = os.path.join(STATE_DIR, "config.json")
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+TV_FLAG = os.path.join(RUNTIME, "tv-display-enabled")
+THEME = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"),
+                     "omarchy/current/theme/colors.toml")
+STEAM = os.path.join(HOME, ".local/share/Steam")
+LUTRIS = os.path.join(HOME, ".local/share/lutris")
+
+TV_OUTPUT = "HDMI-A-1"
+AUDIO_CARD = "alsa_card.pci-0000_01_00.1"
+AUDIO = {
+    "tv": ("output:hdmi-stereo", "alsa_output.pci-0000_01_00.1.hdmi-stereo"),
+    "desk": ("output:hdmi-stereo-extra2", "alsa_output.pci-0000_01_00.1.hdmi-stereo-extra2"),
+}
+DEFAULTS = {"pc_input": "HDMI_2", "streamer_input": "HDMI_1"}
+KEYS = {"up", "down", "left", "right", "ok", "back", "home", "settings", "playpause", "next", "previous"}
+NOT_GAMES = re.compile(r"^(Proton|Steam Linux Runtime|Steamworks Common|SteamVR)|Redistributable", re.I)
+COOKIE = "cc_token"
+TOKEN_AGE = 365 * 24 * 3600
+
+
+# --- config -----------------------------------------------------------------------------
+
+_cfg_lock = threading.Lock()
+
+
+def load_config():
+    try:
+        with open(CONFIG) as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        cfg = {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    changed = False
+    if not re.fullmatch(r"\d{4}", str(cfg.get("pin", ""))):
+        cfg["pin"] = f"{secrets.randbelow(10000):04d}"
+        cfg["tokens"] = {}
+        changed = True
+    if not isinstance(cfg.get("tokens"), dict):
+        cfg["tokens"] = {}
+        changed = True
+    for k, v in DEFAULTS.items():
+        if not isinstance(cfg.get(k), str):
+            cfg[k] = v
+            changed = True
+    if changed:
+        save_config(cfg)
+    return cfg
+
+
+def save_config(cfg):
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    tmp = CONFIG + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(cfg, f, indent=2)
+    os.replace(tmp, CONFIG)
+
+
+def token_hash(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+# --- helpers ----------------------------------------------------------------------------
+
+def run(cmd, timeout=10):
+    """Run a command; returns (ok, stdout)."""
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, str(e)
+    return res.returncode == 0, res.stdout.strip()
+
+
+def detach(cmd):
+    """Start an app outside this service so stopping Couch Command never kills it."""
+    if shutil.which("uwsm-app"):
+        cmd = ["uwsm-app", "--", *cmd]
+    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def tv(*args, timeout=5):
+    ok, out = run(["omarchy-shell", "tv", *map(str, args)], timeout)
+    if not ok:
+        raise RuntimeError("TV plugin not reachable (is the Omarchy shell running?)")
+    return out
+
+
+def tv_status():
+    try:
+        return json.loads(tv("status"))
+    except (RuntimeError, ValueError):
+        return {"online": False, "error": "TV plugin not reachable"}
+
+
+def wait_for(check, seconds, step=0.5):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if check():
+            return True
+        time.sleep(step)
+    return check()
+
+
+# --- PC side: TV display, audio ----------------------------------------------------------
+
+def tv_display_on():
+    ok, out = run(["hyprctl", "monitors", "-j"])
+    if not ok:
+        return False
+    try:
+        return any(m.get("name") == TV_OUTPUT for m in json.loads(out))
+    except ValueError:
+        return False
+
+
+def set_tv_display(on):
+    if on:
+        open(TV_FLAG, "a").close()
+        if not tv_display_on():
+            run(["hyprctl", "reload"])
+            if not wait_for(tv_display_on, 8):
+                raise RuntimeError("the TV did not come up as a display")
+    else:
+        try:
+            os.remove(TV_FLAG)
+        except FileNotFoundError:
+            pass
+        if tv_display_on():
+            run(["hyprctl", "eval", f"hl.monitor({{ output = '{TV_OUTPUT}', disabled = true }})"])
+
+
+def audio_target():
+    ok, out = run(["pactl", "list", "cards"])
+    if not ok:
+        return ""
+    active, in_card = "", False
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("Name: "):
+            in_card = line[6:] == AUDIO_CARD
+        elif in_card and line.startswith("Active Profile:"):
+            active = line.split(":", 1)[1].strip()
+            break
+    return next((k for k, (profile, _) in AUDIO.items() if profile == active), "")
+
+
+def set_audio(target):
+    profile, sink = AUDIO[target]
+    if audio_target() != target:
+        run(["pactl", "set-card-profile", AUDIO_CARD, profile])
+        time.sleep(0.5)
+    run(["pactl", "set-default-sink", sink])
+    ok, out = run(["pactl", "list", "short", "sink-inputs"])
+    for line in out.splitlines() if ok else []:
+        run(["pactl", "move-sink-input", line.split("\t")[0], sink])
+
+
+def focus_tv():
+    run(["hyprctl", "dispatch", f'hl.dsp.focus({{ monitor = "{TV_OUTPUT}" }})'])
+
+
+# --- games -----------------------------------------------------------------------------
+
+def read_vdf_text(path):
+    """Flat key/value pairs from a text VDF (enough for appmanifest files)."""
+    try:
+        with open(path, errors="replace") as f:
+            return dict(re.findall(r'^\s*"([^"]+)"\s+"([^"]*)"', f.read(), re.M))
+    except OSError:
+        return {}
+
+
+def read_vdf_binary(data):
+    """Parse Steam's binary VDF (shortcuts.vdf) into nested dicts."""
+    pos = 0
+
+    def cstr():
+        nonlocal pos
+        end = data.index(b"\x00", pos)
+        s = data[pos:end].decode("utf-8", "replace")
+        pos = end + 1
+        return s
+
+    def node():
+        nonlocal pos
+        out = {}
+        while pos < len(data):
+            kind = data[pos]
+            pos += 1
+            if kind == 0x08:
+                return out
+            key = cstr()
+            if kind == 0x00:
+                out[key] = node()
+            elif kind == 0x01:
+                out[key] = cstr()
+            elif kind == 0x02:
+                out[key] = struct.unpack_from("<I", data, pos)[0]
+                pos += 4
+            elif kind == 0x07:
+                out[key] = struct.unpack_from("<Q", data, pos)[0]
+                pos += 8
+            else:
+                raise ValueError(f"unknown VDF type {kind:#x}")
+        return out
+
+    return node()
+
+
+def steam_libraries():
+    libs = [STEAM]
+    vdf = os.path.join(STEAM, "steamapps/libraryfolders.vdf")
+    try:
+        with open(vdf, errors="replace") as f:
+            libs += re.findall(r'"path"\s+"([^"]+)"', f.read())
+    except OSError:
+        pass
+    seen, out = set(), []
+    for lib in libs:
+        real = os.path.realpath(lib)
+        if real not in seen and os.path.isdir(os.path.join(real, "steamapps")):
+            seen.add(real)
+            out.append(real)
+    return out
+
+
+def steam_art(appid):
+    """Portrait cover if Steam cached one, else the wide header."""
+    base = os.path.join(STEAM, "appcache/librarycache")
+    folder = os.path.join(base, str(appid))
+    found = {}
+    # Newer Steam nests each image in a hash-named folder: <appid>/<hash>/library_capsule.jpg
+    for root, _, files in os.walk(folder):
+        for name in files:
+            found.setdefault(name, os.path.join(root, name))
+    for name in ("library_600x900.jpg", "library_capsule.jpg", "library_header.jpg", "header.jpg"):
+        if name in found:
+            return found[name]
+    legacy = os.path.join(base, f"{appid}_library_600x900.jpg")
+    return legacy if os.path.isfile(legacy) else ""
+
+
+def steam_games():
+    games = []
+    for lib in steam_libraries():
+        apps = os.path.join(lib, "steamapps")
+        for name in os.listdir(apps):
+            if not re.fullmatch(r"appmanifest_\d+\.acf", name):
+                continue
+            m = read_vdf_text(os.path.join(apps, name))
+            appid, title = m.get("appid", ""), m.get("name", "")
+            if not appid.isdigit() or not title or NOT_GAMES.search(title):
+                continue
+            games.append({"id": f"steam:{appid}", "name": title, "source": "Steam",
+                          "played": int(m.get("LastPlayed", "0") or 0), "art": steam_art(appid),
+                          "launch": ["steam", f"steam://rungameid/{appid}"]})
+    for path in sorted(_glob(os.path.join(STEAM, "userdata"), "config/shortcuts.vdf")):
+        try:
+            with open(path, "rb") as f:
+                tree = read_vdf_binary(f.read())
+        except (OSError, ValueError, IndexError, struct.error):
+            continue
+        for entry in (tree.get("shortcuts") or {}).values():
+            if not isinstance(entry, dict):
+                continue
+            title = entry.get("AppName") or entry.get("appname") or ""
+            appid = entry.get("appid")
+            if not title or not isinstance(appid, int):
+                continue
+            gameid = (appid << 32) | 0x02000000
+            games.append({"id": f"steam:{gameid}", "name": title, "source": "Steam shortcut",
+                          "played": int(entry.get("LastPlayTime") or 0), "art": "",
+                          "launch": ["steam", f"steam://rungameid/{gameid}"]})
+    return games
+
+
+def _glob(root, tail):
+    try:
+        users = os.listdir(root)
+    except OSError:
+        return []
+    return [os.path.join(root, u, tail) for u in users if os.path.isfile(os.path.join(root, u, tail))]
+
+
+def lutris_games():
+    db = os.path.join(LUTRIS, "pga.db")
+    if not os.path.isfile(db):
+        return []
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+        rows = con.execute("select id, name, slug, lastplayed from games where installed = 1").fetchall()
+        con.close()
+    except sqlite3.Error:
+        return []
+    out = []
+    for gid, name, slug, played in rows:
+        art = ""
+        for ext in ("jpg", "png"):
+            p = os.path.join(LUTRIS, "coverart", f"{slug}.{ext}")
+            if slug and os.path.isfile(p):
+                art = p
+                break
+        title = name or slug or "?"
+        if title.islower():
+            title = title.title()
+        out.append({"id": f"lutris:{gid}", "name": title, "source": "Lutris", "played": int(played or 0), "art": art,
+                    "launch": ["lutris", f"lutris:rungameid/{gid}"]})
+    return out
+
+
+_games_cache = {"at": 0.0, "games": []}
+
+
+def all_games(fresh=False):
+    if fresh or time.monotonic() - _games_cache["at"] > 30:
+        games = steam_games() + lutris_games()
+        games.sort(key=lambda g: (-g["played"], g["name"].lower()))
+        _games_cache.update(at=time.monotonic(), games=games)
+    return _games_cache["games"]
+
+
+def find_game(gid):
+    for g in all_games():
+        if g["id"] == gid:
+            return g
+    for g in all_games(fresh=True):
+        if g["id"] == gid:
+            return g
+    return None
+
+
+def launch_game(game):
+    if tv_display_on():
+        focus_tv()
+    detach(game["launch"])
+
+
+# --- scenes ----------------------------------------------------------------------------
+
+class Job:
+    """One scene at a time; the phone polls its progress through /api/state."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.state = {"name": "", "step": "", "running": False, "error": "", "at": 0}
+
+    def start(self, name, fn):
+        with self.lock:
+            if self.state["running"]:
+                return False
+            self.state = {"name": name, "step": "Starting", "running": True, "error": "", "at": time.time()}
+
+        def work():
+            try:
+                fn(self.step)
+                self.finish("")
+            except Exception as e:  # report anything to the phone instead of dying silently
+                self.finish(str(e)[:200] or e.__class__.__name__)
+
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def step(self, text):
+        with self.lock:
+            self.state["step"] = text
+
+    def finish(self, error):
+        with self.lock:
+            self.state.update(running=False, error=error, step="Failed" if error else "Done", at=time.time())
+
+    def snapshot(self):
+        with self.lock:
+            return dict(self.state)
+
+
+JOB = Job()
+
+
+def game_night(cfg, game):
+    def scene(step):
+        step("Waking the TV")
+        status = tv_status()
+        if not status.get("online") or status.get("power") != "Active":
+            tv("on")
+            if not wait_for(lambda: tv_status().get("online"), 25, 1):
+                raise RuntimeError("the TV did not wake up")
+        step("Turning on the TV display")
+        set_tv_display(True)
+        step("Switching the TV to the PC")
+        switch_input(cfg["pc_input"])
+        step("Moving sound to the TV")
+        set_audio("tv")
+        focus_tv()
+        if game:
+            step(f"Launching {game['name']}")
+            detach(game["launch"])
+        else:
+            step("Opening Big Picture")
+            detach(["steam", "steam://open/bigpicture"])
+        time.sleep(1)
+    return scene
+
+
+def back_to_desk(cfg, tv_off):
+    def scene(step):
+        step("Moving sound to the desk")
+        set_audio("desk")
+        step("Turning off the TV display")
+        set_tv_display(False)
+        if tv_off:
+            step("Turning the TV off")
+            tv("off")
+        elif tv_status().get("online"):
+            step("Switching the TV to the Streamer")
+            switch_input(cfg["streamer_input"])
+    return scene
+
+
+def switch_input(target):
+    # Right after a wake the plugin has not listed the inputs yet.
+    wait_for(lambda: tv_status().get("inputs"), 8, 0.5)
+    result = tv("input", target)
+    if result != "ok":
+        raise RuntimeError(f"TV input {target}: {result or 'no answer'}")
+    return result
+
+
+# --- theme -----------------------------------------------------------------------------
+
+def theme_css():
+    try:
+        with open(THEME) as f:
+            text = f.read()
+    except OSError:
+        text = ""
+    colors = dict(re.findall(r'^\s*([a-z_]+)\s*=\s*"(#[0-9A-Fa-f]{6})"', text, re.M))
+    mode = (re.search(r'^\s*mode\s*=\s*"(\w+)"', text, re.M) or [None, "dark"])[1]
+    fallback = {"background": "#151E26", "darker_background": "#0B1117", "lighter_background": "#253440",
+                "foreground": "#ECE5D8", "muted": "#88979F", "accent": "#F3B77B", "red": "#EF8D80",
+                "green": "#A9C59A", "selection": "#334D5D"}
+    lines = [f"--{k.replace('_', '-')}: {colors.get(k, v)};" for k, v in fallback.items()]
+    lines.append(f"color-scheme: {'light' if mode == 'light' else 'dark'};")
+    return ":root {\n  " + "\n  ".join(lines) + "\n}\n"
+
+
+# --- HTTP ------------------------------------------------------------------------------
+
+class Limiter:
+    """Wrong PINs: 5 per phone per 10 minutes, 20 in total."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.fails = []
+
+    def blocked(self, ip):
+        now = time.monotonic()
+        with self.lock:
+            self.fails = [(t, i) for t, i in self.fails if now - t < 600]
+            mine = sum(1 for _, i in self.fails if i == ip)
+            return mine >= 5 or len(self.fails) >= 20
+
+    def fail(self, ip):
+        with self.lock:
+            self.fails.append((time.monotonic(), ip))
+
+
+LIMITER = Limiter()
+
+
+def private(ip):
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    if getattr(addr, "ipv4_mapped", None):
+        addr = addr.ipv4_mapped
+    return addr.is_private or addr.is_loopback
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "CouchCommand"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        if os.environ.get("COUCH_DEBUG"):
+            super().log_message(fmt, *args)
+
+    # responses
+
+    def send(self, code, body=b"", ctype="application/json", headers=()):
+        if isinstance(body, str):
+            body = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
+                         "connect-src 'self'; frame-ancestors 'none'")
+        for k, v in headers:
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def json(self, obj, code=200, headers=()):
+        self.send(code, json.dumps(obj), headers=headers)
+
+    def error(self, code, text):
+        self.json({"ok": False, "error": text}, code)
+
+    # auth
+
+    def authed(self):
+        cookies = self.headers.get("Cookie", "")
+        m = re.search(rf"(?:^|;\s*){COOKIE}=([0-9a-f]{{64}})", cookies)
+        if not m:
+            return False
+        h = token_hash(m.group(1))
+        with _cfg_lock:
+            tokens = load_config()["tokens"]
+        return any(hmac.compare_digest(h, k) for k in tokens)
+
+    def body(self):
+        # Always consume the body first so a rejected request never leaves bytes
+        # on the keep-alive connection to be parsed as the next request.
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = -1
+        if not 0 <= n <= 4096:
+            self.close_connection = True
+            raise ValueError("bad request size")
+        raw = self.rfile.read(n)
+        if self.headers.get("X-Couch") != "1":
+            raise PermissionError("missing X-Couch header")
+        data = json.loads(raw or b"{}")
+        if not isinstance(data, dict):
+            raise ValueError("expected a JSON object")
+        return data
+
+    # routing
+
+    def gate(self):
+        if not private(self.client_address[0]):
+            self.error(403, "home network only")
+            return False
+        return True
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        if not self.gate():
+            return
+        path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
+        if path == "/theme.css":
+            return self.send(200, theme_css(), "text/css; charset=utf-8")
+        if not path.startswith("/api/"):
+            return self.static(path)
+        if path == "/api/me":
+            return self.json({"ok": True, "authed": self.authed()})
+        if not self.authed():
+            return self.error(401, "sign in first")
+        if path == "/api/state":
+            return self.json(self.state())
+        if path == "/api/games":
+            games = [{k: g[k] for k in ("id", "name", "source")} | {"art": bool(g["art"])} for g in all_games()]
+            return self.json({"ok": True, "games": games})
+        if path == "/api/apps":
+            try:
+                return self.json({"ok": True, "apps": json.loads(tv("apps"))})
+            except (RuntimeError, ValueError) as e:
+                return self.json({"ok": False, "apps": [], "error": str(e)})
+        m = re.fullmatch(r"/api/art/((?:steam|lutris):\d+)", path)
+        if m:
+            g = find_game(m.group(1))
+            if not g or not g["art"]:
+                return self.error(404, "no art")
+            with open(g["art"], "rb") as f:
+                data = f.read()
+            return self.send(200, data, mimetypes.guess_type(g["art"])[0] or "image/jpeg",
+                             headers=[("Cache-Control", "private, max-age=86400")])
+        self.error(404, "not found")
+
+    def do_POST(self):
+        if not self.gate():
+            self.close_connection = True
+            return
+        path = urllib.parse.urlsplit(self.path).path
+        try:
+            data = self.body()
+        except PermissionError as e:
+            return self.error(403, str(e))
+        except ValueError as e:
+            return self.error(400, str(e))
+        if path == "/api/login":
+            return self.login(data)
+        if not self.authed():
+            return self.error(401, "sign in first")
+        try:
+            result = self.action(path, data)
+        except (RuntimeError, ValueError, KeyError) as e:
+            return self.error(400, str(e))
+        if result is None:
+            return self.error(404, "not found")
+        self.json({"ok": True, **result})
+
+    def login(self, data):
+        ip = self.client_address[0]
+        if LIMITER.blocked(ip):
+            return self.error(429, "too many wrong PINs, try again in a few minutes")
+        pin = str(data.get("pin", ""))
+        with _cfg_lock:
+            cfg = load_config()
+            if not hmac.compare_digest(pin.encode(), cfg["pin"].encode()):
+                LIMITER.fail(ip)
+                return self.error(403, "wrong PIN")
+            token = secrets.token_hex(32)
+            cfg["tokens"][token_hash(token)] = {
+                "device": (self.headers.get("User-Agent") or "")[:120], "since": int(time.time())}
+            save_config(cfg)
+        cookie = f"{COOKIE}={token}; Max-Age={TOKEN_AGE}; Path=/; HttpOnly; SameSite=Strict"
+        self.json({"ok": True}, headers=[("Set-Cookie", cookie)])
+
+    def state(self):
+        with _cfg_lock:
+            cfg = load_config()
+        return {"ok": True, "tv": tv_status(), "tvDisplay": tv_display_on(), "audio": audio_target(),
+                "inputs": {"pc": cfg["pc_input"], "streamer": cfg["streamer_input"]}, "job": JOB.snapshot()}
+
+    def action(self, path, data):
+        with _cfg_lock:
+            cfg = load_config()
+        if path == "/api/tv":
+            act = data.get("action")
+            if act in ("on", "off", "power", "up", "down", "mute"):
+                tv(act)
+            elif act == "volume":
+                tv("volume", max(0, min(100, int(data.get("value", 0)))))
+            else:
+                raise ValueError("unknown TV action")
+            return {}
+        if path == "/api/tv/input":
+            target = {"pc": cfg["pc_input"], "streamer": cfg["streamer_input"]}.get(data.get("id"), data.get("id"))
+            if not re.fullmatch(r"[A-Za-z0-9_.\-]{1,64}", str(target or "")):
+                raise ValueError("bad input")
+            return {"input": switch_input(target) and target}
+        if path == "/api/tv/key":
+            if data.get("key") not in KEYS:
+                raise ValueError("unknown key")
+            tv("key", data["key"])
+            return {}
+        if path == "/api/tv/app":
+            name = str(data.get("name", ""))[:40]
+            result = tv("app", name)
+            if result != "ok":
+                raise RuntimeError(result or "could not open the app")
+            return {}
+        if path == "/api/tv/type":
+            text = str(data.get("text", ""))[:200]
+            if text:
+                tv("type", text)
+            return {}
+        if path == "/api/display":
+            set_tv_display(bool(data.get("tv")))
+            return {"tvDisplay": tv_display_on()}
+        if path == "/api/audio":
+            if data.get("to") not in AUDIO:
+                raise ValueError("audio goes to tv or desk")
+            set_audio(data["to"])
+            return {"audio": audio_target()}
+        if path == "/api/launch":
+            game = find_game(str(data.get("id", "")))
+            if not game:
+                raise ValueError("no such game")
+            launch_game(game)
+            return {"launched": game["name"]}
+        if path == "/api/gamenight":
+            game = None
+            if data.get("id"):
+                game = find_game(str(data["id"]))
+                if not game:
+                    raise ValueError("no such game")
+            if not JOB.start("Game Night", game_night(cfg, game)):
+                raise RuntimeError("already busy with " + JOB.snapshot()["name"])
+            return {}
+        if path == "/api/desk":
+            if not JOB.start("Back to desk", back_to_desk(cfg, bool(data.get("tvOff")))):
+                raise RuntimeError("already busy with " + JOB.snapshot()["name"])
+            return {}
+        return None
+
+    def static(self, path):
+        if path in ("", "/"):
+            path = "/index.html"
+        rel = os.path.normpath(path.lstrip("/"))
+        full = os.path.join(WEB, rel)
+        if rel.startswith("..") or not os.path.isfile(full):
+            return self.error(404, "not found")
+        with open(full, "rb") as f:
+            data = f.read()
+        ctype = {".webmanifest": "application/manifest+json", ".js": "text/javascript; charset=utf-8",
+                 ".css": "text/css; charset=utf-8", ".html": "text/html; charset=utf-8",
+                 ".svg": "image/svg+xml"}.get(os.path.splitext(full)[1], "application/octet-stream")
+        self.send(200, data, ctype)
+
+
+class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] not in ("serve", "pin"):
+        print(__doc__)
+        return 2
+    if args[0] == "pin":
+        with _cfg_lock:
+            cfg = load_config()
+            if "--new" in args:
+                cfg["pin"] = f"{secrets.randbelow(10000):04d}"
+                cfg["tokens"] = {}
+                save_config(cfg)
+                print("New PIN; every phone has to sign in again.")
+        print(cfg["pin"])
+        return 0
+    port = 8787
+    if "--port" in args:
+        port = int(args[args.index("--port") + 1])
+    with _cfg_lock:
+        load_config()
+    httpd = Server(("0.0.0.0", port), Handler)
+    print(f"Couch Command on http://0.0.0.0:{port}", flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

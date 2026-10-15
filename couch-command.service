@@ -1,0 +1,12 @@
+[Unit]
+Description=Couch Command (phone remote for the living room)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/python3 -I %h/Work/couch-command/couchd.py serve --port 8787
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target
