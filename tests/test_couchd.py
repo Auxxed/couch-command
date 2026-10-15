@@ -290,6 +290,21 @@ class Server(unittest.TestCase):
             couchd.pc_on_tv, couchd.tv_display_on = saved
         self.assertEqual(calls, [True, False])
 
+    def test_extra_pin_signs_in(self):
+        with couchd._cfg_lock:
+            cfg = couchd.load_config()
+            extra = "0000" if cfg["pin"] != "0000" else "1111"
+            cfg["extra_pins"] = [extra, "bad"]
+            couchd.save_config(cfg)
+        try:
+            self.assertEqual(self.request("POST", "/api/login", {"pin": extra})[0], 200)
+            self.assertEqual(self.request("POST", "/api/login", {"pin": "bad"})[0], 403)
+        finally:
+            with couchd._cfg_lock:
+                cfg = couchd.load_config()
+                cfg["extra_pins"] = []
+                couchd.save_config(cfg)
+
     def test_new_pin_signs_everyone_out(self):
         cookie = self.login()
         with couchd._cfg_lock:

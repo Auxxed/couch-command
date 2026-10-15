@@ -15,8 +15,9 @@ A phone remote for the living room, served from the PC on the home network.
 
 ```sh
 systemctl --user enable --now couch-command    # via ~/.config/systemd/user/couch-command.service
-python3 couchd.py pin          # the PIN to type on the phone
-python3 couchd.py pin --new    # new PIN; signs every phone out
+python3 couchd.py pin          # the PINs that sign in
+python3 couchd.py pin --new    # new PIN; drops extra PINs, signs every phone out
+python3 couchd.py pin --add 1234      # also accept another PIN (--remove to drop it)
 ```
 
 Open `http://<pc-ip>:8787` on the phone and use "Add to Home screen".

@@ -2,8 +2,10 @@
 """Couch Command: a phone remote for the living room. Standard library only.
 
   couchd.py serve [--port N]   run the web server (default port 8787)
-  couchd.py pin                show the pairing PIN
-  couchd.py pin --new          new PIN; signs every phone out
+  couchd.py pin                show the PINs that sign in
+  couchd.py pin --new          new PIN; drops extra PINs, signs every phone out
+  couchd.py pin --add NNNN     also accept NNNN
+  couchd.py pin --remove NNNN  stop accepting an extra PIN
 
 TV and Streamer control go through the auxxed.tvremote bar plugin
 (`omarchy-shell tv ...`), so there is one connection to each device.
@@ -94,6 +96,12 @@ def save_config(cfg):
     with os.fdopen(fd, "w") as f:
         json.dump(cfg, f, indent=2)
     os.replace(tmp, CONFIG)
+
+
+def all_pins(cfg):
+    """The main PIN plus any extra ones (couchd.py pin --add NNNN)."""
+    extra = cfg.get("extra_pins") if isinstance(cfg.get("extra_pins"), list) else []
+    return [cfg["pin"]] + [p for p in extra if isinstance(p, str) and re.fullmatch(r"\d{4}", p)]
 
 
 def token_hash(token):
@@ -789,7 +797,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pin = str(data.get("pin", ""))
         with _cfg_lock:
             cfg = load_config()
-            if not hmac.compare_digest(pin.encode(), cfg["pin"].encode()):
+            # Check every PIN so the time taken doesn't hint which one matched.
+            matches = [hmac.compare_digest(pin.encode(), p.encode()) for p in all_pins(cfg)]
+            if not any(matches):
                 LIMITER.fail(ip)
                 return self.error(403, "wrong PIN")
             token = secrets.token_hex(32)
@@ -919,10 +929,23 @@ def main():
             cfg = load_config()
             if "--new" in args:
                 cfg["pin"] = f"{secrets.randbelow(10000):04d}"
+                cfg["extra_pins"] = []
                 cfg["tokens"] = {}
                 save_config(cfg)
-                print("New PIN; every phone has to sign in again.")
-        print(cfg["pin"])
+                print("New PIN (extra PINs removed); every phone has to sign in again.")
+            for flag in ("--add", "--remove"):
+                if flag in args:
+                    i = args.index(flag) + 1
+                    value = args[i] if i < len(args) else ""
+                    if not re.fullmatch(r"\d{4}", value):
+                        print("PINs are 4 digits.", file=sys.stderr)
+                        return 2
+                    extra = [p for p in all_pins(cfg)[1:] if p != value]
+                    if flag == "--add" and value != cfg["pin"]:
+                        extra.append(value)
+                    cfg["extra_pins"] = extra
+                    save_config(cfg)
+        print("\n".join(all_pins(cfg)))
         return 0
     port = 8787
     if "--port" in args:
