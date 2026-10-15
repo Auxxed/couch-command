@@ -201,10 +201,13 @@ def pc_on_tv(on, cfg):
     if on:
         set_tv_display(True)
         set_audio("tv")
-        # Enabling the output usually makes the TV jump to the PC; make sure.
-        status = tv_status()
+        # Enabling the output usually makes the TV jump to the PC, but not always
+        # (not when it was on the PC moments ago). Ask the TV itself: the plugin's
+        # cached input can be 30 s old.
+        status = tv_direct_status()
         if status.get("online") and status.get("input") != cfg["pc_input"]:
             switch_input(cfg["pc_input"])
+        on_pc(cfg)
     else:
         set_audio("desk")
         set_tv_display(False)
@@ -220,26 +223,36 @@ def tv_direct_status():
         return {}
 
 
+# Last TV input the watcher knows about. Scenes that put the TV on the PC set it
+# right away, so a quick switch back is not missed between two looks.
+_watch = {"last": ""}
+
+
+def on_pc(cfg):
+    _watch["last"] = cfg["pc_input"]
+
+
 def watch_input():
     """PC on the TV and the TV goes back to the Streamer (phone, bar plugin or the
     TV's own remote): put display and sound back on the desk."""
-    last = ""
     while True:
-        time.sleep(3)
-        if JOB.snapshot()["running"] or not tv_display_on():
-            last = ""
+        time.sleep(2)
+        if JOB.snapshot()["running"]:
+            continue
+        if not tv_display_on():
+            _watch["last"] = ""
             continue
         status = tv_direct_status()
         current = status.get("input", "") if status.get("online") else ""
         with _cfg_lock:
             cfg = load_config()
-        if last == cfg["pc_input"] and current == cfg["streamer_input"]:
+        if _watch["last"] == cfg["pc_input"] and current == cfg["streamer_input"]:
             print("TV went back to the Streamer: PC off the TV", flush=True)
+            _watch["last"] = ""
             pc_on_tv(False, cfg)
-            last = ""
             continue
         if current:
-            last = current
+            _watch["last"] = current
 
 
 def focus_tv():
@@ -477,6 +490,7 @@ def game_night(cfg, game):
         switch_input(cfg["pc_input"])
         step("Moving sound to the TV")
         set_audio("tv")
+        on_pc(cfg)
         focus_tv()
         if game:
             step(f"Launching {game['name']}")
@@ -804,6 +818,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        # Phones drop idle keep-alive connections all the time; that's not an error.
+        if isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
 
     def server_bind(self):
         # HTTPServer.server_bind does a reverse-DNS getfqdn() that stalls startup ~5 s.

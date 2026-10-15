@@ -102,7 +102,8 @@ class Parsing(unittest.TestCase):
 class Watcher(unittest.TestCase):
     """watch_input: PC -> Streamer while the PC is on the TV puts it back on the desk."""
 
-    def run_watcher(self, inputs, display=True, job=False):
+    def run_watcher(self, inputs, display=True, job=False, start=""):
+        couchd._watch["last"] = start
         seq = iter(inputs)
         calls = []
         saved = (couchd.time.sleep, couchd.tv_display_on, couchd.tv_direct_status, couchd.pc_on_tv, couchd.JOB.snapshot)
@@ -132,6 +133,11 @@ class Watcher(unittest.TestCase):
 
     def test_pc_to_streamer_turns_off(self):
         self.assertEqual(self.run_watcher(["HDMI_2", "HDMI_2", "HDMI_1"]), [False])
+
+    def test_quick_switch_after_pc_on_tv(self):
+        # The live failure: PC on TV, then back to the Streamer before the watcher
+        # ever saw the PC input. on_pc() seeds it, so the first look catches it.
+        self.assertEqual(self.run_watcher(["HDMI_1"], start="HDMI_2"), [False])
 
     def test_streamer_to_pc_does_nothing(self):
         self.assertEqual(self.run_watcher(["HDMI_1", "HDMI_2", "HDMI_2"]), [])
