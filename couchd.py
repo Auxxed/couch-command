@@ -583,7 +583,9 @@ def game_night(cfg, game):
 
 # --- Party Night: Last Call (~/Work/last-call) ------------------------------------------
 PARTY_URL = "http://localhost:8790/tv?autostart=1"
-PARTY_PROFILE = os.path.expanduser("~/.cache/last-call-tv")  # own Chromium, so its flags apply
+PARTY_PROFILE = os.path.expanduser("~/.cache/last-call-tv")  # own browser profile, so its flags apply
+# Brave first (the user's pick), any Chromium-family browser after that.
+PARTY_BROWSERS = ["brave-origin", "brave", "brave-browser", "chromium"]
 
 
 def party_running():
@@ -619,7 +621,10 @@ def party_night(cfg):
         step("Seating Mort")
         close_party()
         place_on_tv({c.get("address", "") for c in clients()})
-        detach(["chromium", f"--user-data-dir={PARTY_PROFILE}", "--autoplay-policy=no-user-gesture-required",
+        browser = next((b for b in PARTY_BROWSERS if shutil.which(b)), None)
+        if not browser:
+            raise RuntimeError("no Brave or Chromium installed")
+        detach([browser, f"--user-data-dir={PARTY_PROFILE}", "--autoplay-policy=no-user-gesture-required",
                 "--no-first-run", "--noerrdialogs", "--kiosk", f"--app={PARTY_URL}"])
         time.sleep(2)
     return scene
