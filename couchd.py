@@ -581,6 +581,50 @@ def game_night(cfg, game):
     return scene
 
 
+# --- Party Night: Last Call (~/Work/last-call) ------------------------------------------
+PARTY_URL = "http://localhost:8790/tv?autostart=1"
+PARTY_PROFILE = os.path.expanduser("~/.cache/last-call-tv")  # own Chromium, so its flags apply
+
+
+def party_running():
+    ok, _ = run(["pgrep", "-f", PARTY_PROFILE])
+    return ok
+
+
+def close_party():
+    if party_running():
+        run(["pkill", "-f", PARTY_PROFILE])
+
+
+def party_night(cfg):
+    def scene(step):
+        step("Opening the bar")
+        run(["systemctl", "--user", "start", "last-call"])
+        step("Waking the TV")
+        status = tv_status()
+        if not status.get("online") or status.get("power") != "Active":
+            tv("on")
+            if not wait_for(lambda: tv_status().get("online"), 25, 1):
+                raise RuntimeError("the TV did not wake up")
+        step("Turning on the TV display")
+        set_tv_display(True)
+        step("Switching the TV to the PC")
+        switch_input(cfg["pc_input"])
+        step("Moving sound to the TV")
+        set_audio("tv")
+        on_pc(cfg)
+        focus_tv()
+        if not wait_for(lambda: run(["curl", "-sf", "-o", "/dev/null", PARTY_URL], timeout=3)[0], 15, 0.5):
+            raise RuntimeError("the Last Call server did not start")
+        step("Seating Mort")
+        close_party()
+        place_on_tv({c.get("address", "") for c in clients()})
+        detach(["chromium", f"--user-data-dir={PARTY_PROFILE}", "--autoplay-policy=no-user-gesture-required",
+                "--no-first-run", "--noerrdialogs", "--kiosk", f"--app={PARTY_URL}"])
+        time.sleep(2)
+    return scene
+
+
 def back_to_desk(cfg, tv_off):
     def scene(step):
         off_pc()
@@ -589,6 +633,7 @@ def back_to_desk(cfg, tv_off):
         step("Turning off the TV display")
         set_tv_display(False)
         close_big_picture()
+        close_party()
         if tv_off:
             step("Turning the TV off")
             tv("off")
@@ -880,6 +925,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if not game:
                     raise ValueError("no such game")
             if not JOB.start("Game Night", game_night(cfg, game)):
+                raise RuntimeError("already busy with " + JOB.snapshot()["name"])
+            return {}
+        if path == "/api/party":
+            if not JOB.start("Party Night", party_night(cfg)):
                 raise RuntimeError("already busy with " + JOB.snapshot()["name"])
             return {}
         if path == "/api/desk":

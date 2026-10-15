@@ -178,6 +178,7 @@ function render() {
   $("#progress").hidden = !running;
   $("#btn-night").disabled = running;
   $("#btn-desk").disabled = running;
+  $("#btn-party").disabled = running;
   $("#btn-desk").hidden = !couch || running;
   if (running) {
     $("#scene-title").textContent = job.name;
@@ -282,6 +283,7 @@ $("#btn-type").addEventListener("click", (e) => {
 
 // Starting stays in the sheet so the progress shows; Back to desk closes it.
 $("#btn-night").addEventListener("click", () => act("/api/gamenight", {}));
+$("#btn-party").addEventListener("click", () => act("/api/party", {}));
 $("#btn-desk").addEventListener("click", () => {
   closeGameNight();
   act("/api/desk", { tvOff: false });
