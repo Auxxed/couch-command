@@ -38,6 +38,10 @@
     <header class="top">
       <span class="dot" id="status-dot"></span>
       <span class="status-text" id="status-text">Connecting…</span>
+      <button class="gn-pill" id="gn-pill" aria-haspopup="dialog">
+        <svg viewBox="0 0 24 24"><path d="M7 8h10a5 5 0 0 1 4.8 6.4l-.6 2A3 3 0 0 1 16 17l-2-2h-4l-2 2a3 3 0 0 1-5.2-.6l-.6-2A5 5 0 0 1 7 8z"/><path d="M8 11v3M6.5 12.5h3M15.5 11.5h.01M17.5 13.5h.01"/></svg>
+        <span id="gn-label">Game Night</span>
+      </button>
       <button class="power" data-tv="power" aria-label="TV power">
         <svg viewBox="0 0 24 24"><path d="M12 3v9M6.3 6.3a8 8 0 1 0 11.4 0"/></svg>
       </button>
@@ -46,21 +50,6 @@
     <main>
       <!-- Remote -->
       <section class="tab" id="tab-remote">
-        <section class="scene" id="scene">
-          <div class="scene-head">
-            <div>
-              <h2 id="scene-title">Game Night</h2>
-              <p class="muted" id="scene-sub">TV on, PC on it, Big Picture.</p>
-            </div>
-            <button class="primary" id="btn-night">Start</button>
-          </div>
-          <button class="toggle" id="tg-couch" aria-pressed="false">
-            <span><b>PC on TV</b><small>Display + sound · Ctrl+Super+Alt+T</small></span><i></i>
-          </button>
-          <button class="ghost" id="btn-desk" hidden>Back to desk</button>
-          <div class="progress" id="progress" hidden><span></span></div>
-        </section>
-
         <div class="controls">
           <div class="segmented" id="inputs">
             <button data-input="streamer">Streamer</button>
@@ -116,6 +105,26 @@
       </button>
     </nav>
   </section>
+
+  <!-- Game Night sheet -->
+  <div class="sheet-backdrop" id="gn-sheet" hidden>
+    <div class="sheet gn" role="dialog" aria-modal="true" aria-labelledby="scene-title">
+      <div class="gn-hero">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 8h10a5 5 0 0 1 4.8 6.4l-.6 2A3 3 0 0 1 16 17l-2-2h-4l-2 2a3 3 0 0 1-5.2-.6l-.6-2A5 5 0 0 1 7 8z"/><path d="M8 11v3M6.5 12.5h3M15.5 11.5h.01M17.5 13.5h.01"/></svg>
+        <div>
+          <h2 id="scene-title">Game Night</h2>
+          <p class="muted" id="scene-sub">Wakes the TV, puts the PC and sound on it, opens Big Picture.</p>
+        </div>
+      </div>
+      <div class="progress" id="progress" hidden><span></span></div>
+      <button class="primary" id="btn-night">Start Game Night</button>
+      <button class="toggle" id="tg-couch" aria-pressed="false">
+        <span><b>PC on TV</b><small>Display + sound only · Ctrl+Super+Alt+T</small></span><i></i>
+      </button>
+      <button class="ghost" id="btn-desk" hidden>Back to desk</button>
+      <button class="link" id="gn-close">Close</button>
+    </div>
+  </div>
 
   <!-- Game sheet -->
   <div class="sheet-backdrop" id="sheet" hidden>

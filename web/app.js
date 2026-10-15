@@ -168,7 +168,13 @@ function render() {
   if (!toggleBusy) $("#tg-couch").setAttribute("aria-pressed", String(couch));
   $("#tg-couch").disabled = running;
 
-  // Game Night card
+  // Game Night button in the top bar: glows while the PC is on the TV.
+  const pill = $("#gn-pill");
+  pill.classList.toggle("on", couch && !running);
+  pill.classList.toggle("busy", running);
+  $("#gn-label").textContent = running ? job.step + "…" : couch ? "Game Night on" : "Game Night";
+
+  // Game Night sheet
   $("#progress").hidden = !running;
   $("#btn-night").disabled = running;
   $("#btn-desk").disabled = running;
@@ -178,8 +184,10 @@ function render() {
     $("#scene-sub").textContent = job.step + "…";
   } else {
     $("#scene-title").textContent = couch ? "Game Night is on" : "Game Night";
-    $("#scene-sub").textContent = couch ? "Pick a game in Games." : "TV on, PC on it, Big Picture.";
-    $("#btn-night").textContent = couch ? "Big Picture" : "Start";
+    $("#scene-sub").textContent = couch
+      ? "The PC is on the TV. Pick a game in Games, or open Big Picture."
+      : "Wakes the TV, puts the PC and sound on it, opens Big Picture.";
+    $("#btn-night").textContent = couch ? "Open Big Picture" : "Start Game Night";
     if (job.at && job.at !== lastJobAt) {
       if (lastJobAt) toast(job.error ? `${job.name} failed: ${job.error}` : `${job.name}: done`, !!job.error);
       lastJobAt = job.at;
@@ -272,8 +280,25 @@ $("#btn-type").addEventListener("click", (e) => {
 
 // --- Game Night --------------------------------------------------------------
 
+// Starting stays in the sheet so the progress shows; Back to desk closes it.
 $("#btn-night").addEventListener("click", () => act("/api/gamenight", {}));
-$("#btn-desk").addEventListener("click", () => act("/api/desk", { tvOff: false }));
+$("#btn-desk").addEventListener("click", () => {
+  closeGameNight();
+  act("/api/desk", { tvOff: false });
+});
+
+function openGameNight() {
+  buzz();
+  $("#gn-sheet").hidden = false;
+}
+
+function closeGameNight() {
+  $("#gn-sheet").hidden = true;
+}
+
+$("#gn-pill").addEventListener("click", openGameNight);
+$("#gn-close").addEventListener("click", closeGameNight);
+$("#gn-sheet").addEventListener("click", (e) => { if (e.target.id === "gn-sheet") closeGameNight(); });
 
 // --- games -------------------------------------------------------------------
 
