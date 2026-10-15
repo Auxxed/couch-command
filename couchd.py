@@ -211,6 +211,13 @@ def pc_on_tv(on, cfg):
     else:
         set_audio("desk")
         set_tv_display(False)
+        close_big_picture()
+
+
+def close_big_picture():
+    """Big Picture would follow the PC to a desk monitor, fullscreen. Games stay open."""
+    if any(c.get("title") == "Steam Big Picture Mode" for c in clients()):
+        detach(["steam", "steam://close/bigpicture"])
 
 
 def tv_direct_status():
@@ -430,9 +437,47 @@ def find_game(gid):
 
 
 def launch_game(game):
-    if tv_display_on():
-        focus_tv()
     detach(game["launch"])
+
+
+def clients():
+    ok, out = run(["hyprctl", "clients", "-j"])
+    try:
+        return json.loads(out) if ok else []
+    except ValueError:
+        return []
+
+
+def tv_monitor_id():
+    ok, out = run(["hyprctl", "monitors", "-j"])
+    try:
+        return next((m["id"] for m in json.loads(out) if m.get("name") == TV_OUTPUT), None) if ok else None
+    except ValueError:
+        return None
+
+
+def place_on_tv(before, seconds=90):
+    """Steam opens Big Picture (and some games) where its own window last was, not
+    on the focused TV. Watch for the first new window and move it to the TV."""
+    def work():
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            time.sleep(0.5)
+            tv_id = tv_monitor_id()
+            if tv_id is None:
+                return  # the PC left the TV meanwhile
+            for c in clients():
+                addr = c.get("address", "")
+                if addr in before or not c.get("mapped", True):
+                    continue
+                if c.get("class") == "steam" and c.get("title") != "Steam Big Picture Mode":
+                    before.add(addr)  # Steam's own dialogs and the library window
+                    continue
+                if c.get("monitor") != tv_id:
+                    run(["hyprctl", "dispatch",
+                         f"hl.dsp.window.move({{ monitor = '{TV_OUTPUT}', window = 'address:{addr}' }})"])
+                return
+    threading.Thread(target=work, daemon=True).start()
 
 
 # --- scenes ----------------------------------------------------------------------------
@@ -492,6 +537,9 @@ def game_night(cfg, game):
         set_audio("tv")
         on_pc(cfg)
         focus_tv()
+        # An already-open Big Picture counts as new, so it gets moved too.
+        place_on_tv({c.get("address", "") for c in clients()
+                     if game or c.get("title") != "Steam Big Picture Mode"})
         if game:
             step(f"Launching {game['name']}")
             detach(game["launch"])
@@ -508,6 +556,7 @@ def back_to_desk(cfg, tv_off):
         set_audio("desk")
         step("Turning off the TV display")
         set_tv_display(False)
+        close_big_picture()
         if tv_off:
             step("Turning the TV off")
             tv("off")
