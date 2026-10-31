@@ -46,7 +46,10 @@ TV_BRIDGE = os.path.join(HOME, ".config/omarchy/plugins/auxxed.tvremote/bridge/t
 STEAM = os.path.join(HOME, ".local/share/Steam")
 LUTRIS = os.path.join(HOME, ".local/share/lutris")
 
-TV_OUTPUT = "HDMI-A-1"
+# Matched by description, not port: the TV's connector name has changed before
+# (HDMI-A-1 -> HDMI-A-2). Hyprland accepts "desc:" wherever it takes a monitor.
+TV_DESC = "LG Electronics LG TV SSCR2"
+TV_OUTPUT = f"desc:{TV_DESC}"
 AUDIO_CARD = "alsa_card.pci-0000_01_00.1"
 AUDIO = {
     "tv": ("output:hdmi-stereo", "alsa_output.pci-0000_01_00.1.hdmi-stereo"),
@@ -157,7 +160,7 @@ def tv_display_on():
     if not ok:
         return False
     try:
-        return any(m.get("name") == TV_OUTPUT for m in json.loads(out))
+        return any(m.get("description", "").startswith(TV_DESC) for m in json.loads(out))
     except ValueError:
         return False
 
@@ -482,7 +485,7 @@ def clients():
 def tv_monitor_id():
     ok, out = run(["hyprctl", "monitors", "-j"])
     try:
-        return next((m["id"] for m in json.loads(out) if m.get("name") == TV_OUTPUT), None) if ok else None
+        return next((m["id"] for m in json.loads(out) if m.get("description", "").startswith(TV_DESC)), None) if ok else None
     except ValueError:
         return None
 
@@ -581,7 +584,7 @@ def game_night(cfg, game):
     return scene
 
 
-# --- Party Night: Last Call (~/Work/last-call) ------------------------------------------
+# --- Party Night: Last Call (~/Work/Ai Games/last-call) ------------------------------------------
 PARTY_URL = "http://localhost:8790/tv?autostart=1"
 PARTY_PROFILE = os.path.expanduser("~/.cache/last-call-tv")  # own browser profile, so its flags apply
 # Brave first (the user's pick), any Chromium-family browser after that.

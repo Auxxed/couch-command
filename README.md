@@ -7,7 +7,7 @@ A phone remote for the living room, served from the PC on the home network.
   so the TV and Streamer each keep a single connection.
 - **Games:** Steam games, Steam shortcuts (non-Steam games) and Lutris, newest played first.
   Each one plays on the TV or at the desk.
-- **Game Night:** wakes the TV, turns on HDMI-A-1 as a display, switches the TV to the PC,
+- **Game Night:** wakes the TV, turns on the TV as a display, switches the TV to the PC,
   moves sound to the TV and opens the game (or Big Picture) there.
   **Back to desk** reverses it and switches the TV back to the Streamer.
 
