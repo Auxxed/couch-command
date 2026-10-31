@@ -85,6 +85,94 @@
 
         <h3>Streamer apps</h3>
         <div class="apps" id="apps"></div>
+
+        <!-- Puffco Peak through QuickPuff: shows only while QuickPuff runs. No heat button, by design. -->
+        <section class="peak" id="peak" hidden>
+          <h3 id="peak-title">Peak</h3>
+          <div class="peak-card" id="peak-card">
+            <div class="peak-head">
+              <span class="dot" id="peak-dot"></span>
+              <span class="peak-state" id="peak-state" aria-live="polite">—</span>
+              <span class="peak-batt" id="peak-batt" hidden>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="17" height="10" rx="2"/><path d="M22 11v2"/><rect class="level" id="peak-batt-level" x="4.5" y="9.5" width="12" height="5" rx="1"/></svg>
+                <svg id="peak-bolt" viewBox="0 0 24 24" aria-hidden="true" hidden><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg>
+                <span id="peak-batt-text"></span>
+              </span>
+            </div>
+            <div class="peak-live" id="peak-live">
+              <b class="peak-temp" id="peak-temp">—</b>
+              <span class="peak-timer" id="peak-timer" hidden>
+                <b id="peak-left">0:00</b>
+                <small id="peak-left-label">to ready</small>
+              </span>
+            </div>
+            <div class="peak-bar" id="peak-bar" hidden><span id="peak-fill"></span></div>
+            <div class="peak-profiles" id="peak-profiles"></div>
+            <p class="peak-note" id="peak-note" hidden></p>
+            <button class="peak-stop" id="peak-stop" hidden>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+              Stop
+            </button>
+          </div>
+        </section>
+
+        <!-- The Peak's own lights (QuickPuff's Lights tab). Folded until opened. -->
+        <section class="peak" id="lights" hidden>
+          <h3 id="lights-heading">Peak lights</h3>
+          <div class="peak-card lights-card" id="lights-card">
+            <button class="toggle lt-lantern" id="lt-lantern" aria-pressed="false">
+              <span class="lt-orb" id="lt-orb" aria-hidden="true"></span>
+              <span><b>Lantern</b><small id="lt-lantern-sub">Off</small></span><i></i>
+            </button>
+            <button class="lt-more" id="lt-more" aria-expanded="false" aria-controls="lt-body">
+              <span id="lt-more-label">Brightness, colors and cycles</span>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+            </button>
+
+            <div class="lt-body" id="lt-body" hidden>
+              <h4>LEDs</h4>
+              <div class="lt-slider">
+                <label for="lt-bright">Brightness</label><span id="lt-bright-read">—</span>
+                <input type="range" id="lt-bright" min="0" max="255" step="5" value="80">
+              </div>
+              <button class="toggle" id="lt-stealth" aria-pressed="false"><span><b>Stealth mode</b></span><i></i></button>
+              <div class="lt-stepper">
+                <span>Turn off after</span>
+                <button id="lt-timeout-down" aria-label="Sooner"><svg viewBox="0 0 24 24"><path d="M6 12h12"/></svg></button>
+                <b id="lt-timeout">—</b>
+                <button id="lt-timeout-up" aria-label="Later"><svg viewBox="0 0 24 24"><path d="M6 12h12M12 6v12"/></svg></button>
+              </div>
+
+              <h4 id="lt-color-title">Profile light</h4>
+              <p class="lt-note">The color this profile glows with while it heats.</p>
+              <div class="lt-swatches" id="lt-swatches"></div>
+
+              <h4 id="lt-cycle-title">Color cycle</h4>
+              <button class="toggle" id="lt-cycle-on" aria-pressed="false"><span><b>Cycle colors</b></span><i></i></button>
+              <div class="lt-styles" id="lt-styles"></div>
+              <div class="lt-palettes" id="lt-palettes"></div>
+              <div class="lt-dots" id="lt-dots" aria-label="Cycle colors"></div>
+              <div class="lt-slider">
+                <label for="lt-tempo">Speed</label><span id="lt-tempo-read">Groovy</span>
+                <input type="range" id="lt-tempo" min="10" max="100" step="5" value="50">
+              </div>
+              <button class="toggle" id="lt-inhale" aria-pressed="false"><span><b>React to inhales</b></span><i></i></button>
+              <p class="lt-note" id="lt-cycle-note"></p>
+
+              <h4>Lantern colors</h4>
+              <button class="toggle" id="lt-theme" aria-pressed="false"><span><b>Match my Omarchy theme</b></span><i></i></button>
+              <button class="toggle" id="lt-music" aria-pressed="false"><span><b>Match the album art playing</b></span><i></i></button>
+              <button class="toggle" id="lt-visualizer" aria-pressed="false"><span><b>Dance to the music</b></span><i></i></button>
+              <p class="lt-note" id="lt-ambient-note"></p>
+
+              <div id="lt-saved-block" hidden>
+                <h4>My lights</h4>
+                <p class="lt-note" id="lt-saved-note"></p>
+                <div class="lt-saved" id="lt-saved"></div>
+              </div>
+            </div>
+          </div>
+        </section>
       </section>
 
       <!-- Games -->

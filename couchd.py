@@ -10,6 +10,8 @@
 TV and Streamer control go through the auxxed.tvremote bar plugin
 (`omarchy-shell tv ...`), so there is one connection to each device.
 The TV as a PC display reuses the flag that ~/.config/hypr/monitors.lua reads.
+The Puffco Peak card asks the QuickPuff daemon's socket for its status and can
+pick a profile or stop a heat cycle, nothing else: the phone never heats it.
 
 State lives in $XDG_STATE_HOME/couch-command/config.json.
 """
@@ -19,11 +21,13 @@ import hmac
 import http.server
 import ipaddress
 import json
+import math
 import mimetypes
 import os
 import re
 import secrets
 import shutil
+import socket
 import socketserver
 import sqlite3
 import struct
@@ -660,6 +664,375 @@ def switch_input(target):
     return result
 
 
+# --- Puffco Peak, through the QuickPuff daemon ------------------------------------------
+# One short connection per question to QuickPuff's socket (newline-delimited JSON).
+# The user's rule: the phone may never start a heat cycle. So couchd knows a fixed
+# list of daemon commands (status, profile, stop, and the Lights tab's), every route
+# below names its command itself, and nothing from the phone ever becomes a command
+# name. None of them heats the Peak.
+PEAK_SOCKET = os.environ.get("QUICKPUFF_SOCKET") or os.path.join(RUNTIME, "quickpuff.sock")
+PEAK_READ_TIMEOUT = 5.0
+PEAK_WRITE_TIMEOUT = 10.0
+PEAK_COMMANDS = {
+    "status": "read",
+    "set_profile": "write",
+    "stop_heat": "write",
+    # QuickPuff's Lights tab
+    "start_lantern": "write",
+    "stop_lantern": "write",
+    "set_brightness": "write",
+    "set_stealth": "write",
+    "set_lantern_timeout": "write",
+    "set_profile_color": "write",
+    "set_profile_cycle": "write",
+    "apply_saved_light": "write",
+    "set_theme_light": "write",
+    "set_music_light": "write",
+    "set_visualizer": "write",
+}
+PEAK_MAX_LINE = 1 << 20  # a status line is several KB
+PEAK_MAX_READ = 8 << 20  # pushed status events included
+PEAK_PROFILES = 4
+PEAK_PREHEAT, PEAK_READY, PEAK_COOLING = 7, 8, 9  # QuickPuff's operating_state_id
+PEAK_HEATING = {PEAK_PREHEAT, PEAK_READY}
+# Lights, as QuickPuff's panel offers them.
+PEAK_HEX = re.compile(r"#[0-9a-fA-F]{6}")
+PEAK_LIGHT_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+PEAK_STYLES = ("fade", "spin", "breathe", "disco", "split", "fill", "lava", "confetti")
+PEAK_PROXY_STYLES = ("fade", "spin", "disco", "split", "fill")  # no particle engine on the Proxy
+PEAK_CYCLE_COLORS = 6
+PEAK_LANTERN_STOPS = (60, 300, 600, 900, 1800, 3600, 7200, 14400, 28800)
+PEAK_DEFAULT_BRIGHTNESS = 80  # what the panel shows when the Peak hasn't said
+
+
+class PeakError(RuntimeError):
+    """QuickPuff answered badly, late, or with an error."""
+
+
+class PeakOffline(PeakError):
+    """No QuickPuff daemon on the socket."""
+
+
+def peak_request(cmd, args=None):
+    """Send one allowed command to the QuickPuff daemon and return its result."""
+    if cmd not in PEAK_COMMANDS:
+        raise ValueError("Couch Command doesn't send that to the Peak")
+    timeout = PEAK_READ_TIMEOUT if PEAK_COMMANDS[cmd] == "read" else PEAK_WRITE_TIMEOUT
+    request = (json.dumps({"id": 1, "cmd": cmd, "args": dict(args or {})}) + "\n").encode()
+    deadline = time.monotonic() + timeout
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout)
+        try:
+            sock.connect(PEAK_SOCKET)
+        except (FileNotFoundError, ConnectionRefusedError, NotADirectoryError):
+            raise PeakOffline("QuickPuff isn't running") from None
+        # Only this user's own daemon, as the kernel vouches for it.
+        uid = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))[1]
+        if uid != os.getuid():
+            raise PeakError("the QuickPuff socket belongs to another user")
+        sock.sendall(request)
+        buf, seen = b"", 0
+        while True:
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                if len(line) > PEAK_MAX_LINE:
+                    raise PeakError("QuickPuff's answer was too big")
+                if not line.strip():
+                    continue
+                try:
+                    msg = json.loads(line)
+                except (ValueError, RecursionError):
+                    raise PeakError("QuickPuff sent a garbled answer") from None
+                if not isinstance(msg, dict):
+                    raise PeakError("QuickPuff sent a garbled answer")
+                if "event" in msg or msg.get("id") not in (None, 1):
+                    continue  # a status the daemon pushes to every client
+                if msg.get("ok") is not True:
+                    raise PeakError(str(msg.get("error") or "QuickPuff said no")[:200])
+                return msg.get("result")
+            if len(buf) > PEAK_MAX_LINE:
+                raise PeakError("QuickPuff's answer was too big")
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise PeakError("QuickPuff didn't answer in time")
+            sock.settimeout(left)
+            chunk = sock.recv(65536)
+            if not chunk:
+                raise PeakError("QuickPuff hung up without answering")
+            seen += len(chunk)
+            if seen > PEAK_MAX_READ:
+                raise PeakError("QuickPuff sent too much")
+            buf += chunk
+    except TimeoutError:
+        raise PeakError("QuickPuff didn't answer in time") from None
+    except PeakError:
+        raise
+    except OSError as e:
+        raise PeakError(f"couldn't reach QuickPuff: {e.strerror or e.__class__.__name__}") from None
+    finally:
+        sock.close()
+
+
+def _num(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def _whole(value, lo, hi):
+    n = _num(value)
+    return int(round(n)) if n is not None and lo <= n <= hi else None
+
+
+def _text(value, limit):
+    return "".join(ch for ch in value if ch.isprintable())[:limit].strip() if isinstance(value, str) else ""
+
+
+def _colors(value, limit):
+    if not isinstance(value, list):
+        return []
+    return [c.lower() for c in value[:32] if isinstance(c, str) and PEAK_HEX.fullmatch(c)][:limit]
+
+
+def _light_id(value):
+    return value if isinstance(value, str) and PEAK_LIGHT_ID.fullmatch(value) else None
+
+
+def _style(value):
+    return value if isinstance(value, str) and re.fullmatch(r"[a-z_]{1,24}", value) else ""
+
+
+def _cycle_view(c):
+    """A profile's colour cycle, or None while it wears a steady colour."""
+    if not isinstance(c, dict):
+        return None
+    tempo = _num(c.get("tempo"))
+    return {
+        "style": _style(c.get("style")),
+        "colors": _colors(c.get("colors"), PEAK_CYCLE_COLORS),
+        "tempo": round(min(1.0, max(0.1, tempo)), 2) if tempo is not None else 0.5,
+        "inhale": c.get("inhale") is True,
+    }
+
+
+def _saved_lights_view(value):
+    out = []
+    for x in value[:100] if isinstance(value, list) else []:
+        ident = _light_id(x.get("id")) if isinstance(x, dict) else None
+        if ident and all(y["id"] != ident for y in out):
+            out.append({"id": ident, "name": _text(x.get("name"), 40) or "Light",
+                        "style": _style(x.get("style")), "colors": _colors(x.get("colors"), 8)})
+    return out
+
+
+def peak_view(st):
+    """The QuickPuff status trimmed to what the phone's card shows, in the user's units."""
+    if not isinstance(st, dict):
+        raise PeakError("QuickPuff sent a garbled status")
+    ui = st.get("ui") if isinstance(st.get("ui"), dict) else {}
+    units = "C" if ui.get("units") == "C" else "F"
+    temp_key = "temp_c" if units == "C" else "temp_f"
+    state_id = _whole(st.get("operating_state_id"), 0, 255)
+    left = total = None
+    if state_id in PEAK_HEATING:
+        elapsed, total = _num(st.get("state_elapsed_s")), _num(st.get("state_total_s"))
+        if elapsed is not None and total and total > 0:
+            left = round(max(0.0, total - elapsed), 1)
+        else:
+            total = None
+    profiles = []
+    for p in st.get("profiles") if isinstance(st.get("profiles"), list) else []:
+        index = _whole(p.get("index"), 0, PEAK_PROFILES - 1) if isinstance(p, dict) else None
+        if index is None or any(q["index"] == index for q in profiles):
+            continue
+        color = p.get("color")
+        profiles.append({
+            "index": index,
+            "name": _text(p.get("name"), 32) or f"Profile {index + 1}",
+            "temp": _whole(p.get(temp_key), -100, 2000),
+            "time": _whole(p.get("time"), 0, 3600),
+            "color": color.lower() if isinstance(color, str) and PEAK_HEX.fullmatch(color) else None,
+            "cycle": _cycle_view(p.get("cycle")),
+            "lightId": _light_id(p.get("light_id")),
+        })
+    profiles.sort(key=lambda q: q["index"])
+    charge = st.get("charge_source")
+    demo = st.get("demo")
+    leds = st.get("brightness") if isinstance(st.get("brightness"), dict) else {}
+    brightness = _whole(leds.get("base"), 0, 255)
+    return {
+        "running": True,
+        "connected": st.get("connected") is True,
+        "name": _text(st.get("device_name"), 32),
+        "family": "proxy" if st.get("family") == "proxy" else "peak",
+        "state": _text(st.get("operating_state"), 24),
+        "stateId": state_id,
+        "temp": _whole(st.get("heater_temp_c" if units == "C" else "heater_temp_f"), -100, 2000),
+        "units": units,
+        "left": left,
+        "total": round(total, 1) if left is not None else None,
+        "battery": _whole(st.get("battery"), 0, 100),
+        "charging": isinstance(charge, str) and charge not in ("", "Unplugged"),
+        "profile": _whole(st.get("current_profile"), 0, PEAK_PROFILES - 1),
+        "profiles": profiles,
+        "resting": st.get("resting") is True,
+        "handedOff": st.get("handed_off") is True,
+        "cleanDue": st.get("clean_due") is True,
+        "demo": isinstance(demo, dict) and demo.get("active") is True,
+        # Lights
+        "lantern": st.get("lantern") is True,
+        "brightness": PEAK_DEFAULT_BRIGHTNESS if brightness is None else brightness,
+        "stealth": st.get("stealth") is True,
+        "lanternTimeout": _whole(st.get("lantern_timeout"), 1, 86400),
+        "themeLight": st.get("theme_light") is True,
+        "musicLight": st.get("music_light") is True,
+        "visualizer": st.get("visualizer") is True,
+        "savedLights": _saved_lights_view(st.get("saved_lights")),
+    }
+
+
+def peak_card():
+    """GET /api/peak: always an answer the card can draw, never an error storm."""
+    try:
+        return peak_view(peak_request("status"))
+    except PeakOffline as e:
+        return {"running": False, "connected": False, "error": str(e)}
+    except PeakError as e:
+        return {"running": True, "connected": False, "error": str(e)}
+
+
+def peak_set_profile(index):
+    if type(index) is not int or not 0 <= index < PEAK_PROFILES:
+        raise ValueError(f"profile is 0 to {PEAK_PROFILES - 1}")
+    # Like QuickPuff's own scroll-to-switch: a running cycle keeps its heat.
+    st = peak_request("status")
+    if not isinstance(st, dict):
+        raise PeakError("QuickPuff sent a garbled status")
+    if st.get("operating_state_id") in (PEAK_PREHEAT, PEAK_READY, PEAK_COOLING):
+        raise PeakError("can't switch profiles while the Peak is heating")
+    peak_request("set_profile", {"index": index})
+
+
+def peak_stop():
+    # Never gated on the last status: a stop must go through even if that was stale.
+    peak_request("stop_heat")
+
+
+# --- Peak lights (QuickPuff's Lights tab) -------------------------------------------------
+# Every value is checked here before anything reaches the socket. Light changes are
+# fine mid-session: the Peak glows while it heats, and QuickPuff's panel allows them.
+
+def _want_bool(data, key):
+    value = data.get(key)
+    if type(value) is not bool:
+        raise ValueError(f"{key} must be true or false")
+    return value
+
+
+def _want_index(data):
+    index = data.get("index")
+    if type(index) is not int or not 0 <= index < PEAK_PROFILES:
+        raise ValueError(f"profile is 0 to {PEAK_PROFILES - 1}")
+    return index
+
+
+def _want_hex(value):
+    if not isinstance(value, str) or not PEAK_HEX.fullmatch(value):
+        raise ValueError("colours are #rrggbb")
+    return value.lower()
+
+
+def _peak_status():
+    st = peak_request("status")
+    if not isinstance(st, dict):
+        raise PeakError("QuickPuff sent a garbled status")
+    return st
+
+
+def peak_cycle(data):
+    index = _want_index(data)
+    style = data.get("style")
+    if style not in PEAK_STYLES:
+        raise ValueError("unknown cycle style")
+    colors = data.get("colors")
+    if not isinstance(colors, list) or not 1 <= len(colors) <= PEAK_CYCLE_COLORS:
+        raise ValueError(f"a cycle takes 1 to {PEAK_CYCLE_COLORS} colours")
+    colors = [_want_hex(c) for c in colors]
+    tempo = data.get("tempo")
+    if isinstance(tempo, bool) or not isinstance(tempo, (int, float)) or not math.isfinite(tempo):
+        raise ValueError("tempo is a number")
+    tempo = round(min(1.0, max(0.1, float(tempo))), 2)
+    inhale = _want_bool(data, "inhale")
+    if style not in PEAK_PROXY_STYLES and _peak_status().get("family") == "proxy":
+        raise ValueError(f"the Proxy can't play {style}")
+    peak_request("set_profile_cycle", {"index": index, "style": style, "colors": colors,
+                                       "tempo": tempo, "inhale": inhale})
+    return {"style": style, "colors": colors, "tempo": tempo, "inhale": inhale}
+
+
+def peak_saved_light(data):
+    index = _want_index(data)
+    ident = data.get("id")
+    if _light_id(ident) is None:
+        raise ValueError("bad saved light")
+    # Only a light QuickPuff lists for this Peak right now; the id sent on is its own.
+    saved = _saved_lights_view(_peak_status().get("saved_lights"))
+    entry = next((x for x in saved if x["id"] == ident), None)
+    if entry is None:
+        raise ValueError("no such saved light")
+    peak_request("apply_saved_light", {"id": entry["id"], "index": index})
+    return {"lightId": entry["id"]}
+
+
+# Toggles that take {"on": bool}: route -> the one command it sends.
+PEAK_SWITCHES = {
+    "/api/peak/stealth": "set_stealth",
+    "/api/peak/theme-light": "set_theme_light",
+    "/api/peak/music-light": "set_music_light",
+    "/api/peak/visualizer": "set_visualizer",
+}
+
+
+def peak_route(path, data):
+    """POST /api/peak/...: one route per action. None for anything else."""
+    if path == "/api/peak/profile":
+        peak_set_profile(data.get("index"))
+        return {"profile": data["index"]}
+    if path == "/api/peak/stop":
+        peak_stop()
+        return {}
+    if path == "/api/peak/lantern":
+        on = _want_bool(data, "on")
+        peak_request("start_lantern" if on else "stop_lantern")
+        return {"lantern": on}
+    if path in PEAK_SWITCHES:
+        on = _want_bool(data, "on")
+        peak_request(PEAK_SWITCHES[path], {"enable": on})
+        return {"on": on}
+    if path == "/api/peak/brightness":
+        level = data.get("level")
+        if type(level) is not int or not 0 <= level <= 255:
+            raise ValueError("brightness is 0 to 255")
+        peak_request("set_brightness", {"level": level})
+        return {"brightness": level}
+    if path == "/api/peak/lantern-timeout":
+        seconds = data.get("seconds")
+        if type(seconds) is not int or seconds not in PEAK_LANTERN_STOPS:
+            raise ValueError("not one of the lantern timeouts")
+        peak_request("set_lantern_timeout", {"seconds": seconds})
+        return {"lanternTimeout": seconds}
+    if path == "/api/peak/color":
+        index, hex_color = _want_index(data), _want_hex(data.get("hex"))
+        peak_request("set_profile_color", {"index": index, "hex": hex_color})
+        return {"color": hex_color}
+    if path == "/api/peak/cycle":
+        return peak_cycle(data)
+    if path == "/api/peak/light":
+        return peak_saved_light(data)
+    return None
+
+
 # --- theme -----------------------------------------------------------------------------
 
 def theme_css():
@@ -801,6 +1174,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.error(401, "sign in first")
         if path == "/api/state":
             return self.json(self.state())
+        if path == "/api/peak":
+            return self.json({"ok": True, "peak": peak_card()})
         if path == "/api/games":
             games = [{k: g[k] for k in ("id", "name", "source")} | {"art": bool(g["art"])} for g in all_games()]
             return self.json({"ok": True, "games": games})
@@ -943,6 +1318,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not JOB.start("Back to desk", back_to_desk(cfg, bool(data.get("tvOff")))):
                 raise RuntimeError("already busy with " + JOB.snapshot()["name"])
             return {}
+        # The Peak: profile, stop and lights. There is no route that heats it.
+        if path.startswith("/api/peak/"):
+            return peak_route(path, data)
         return None
 
     def static(self, path):
