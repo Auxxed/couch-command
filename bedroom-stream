@@ -1,0 +1,200 @@
+#!/bin/bash
+# Game streaming to the bedroom: Sunshine on this PC, Moonlight on the bedroom onn.
+# Sunshine captures a virtual screen, BEDROOM, so a game streamed to bed never takes
+# over the desk monitors. Sunshine's "Steam" app runs this as its prep command.
+#
+#   bedroom-stream screen   make sure the BEDROOM screen exists (at login, and before a stream)
+#   bedroom-stream start    keep the PC awake, open Big Picture on the BEDROOM screen
+#   bedroom-stream stop     close Big Picture, let the PC idle again if it could before
+#   bedroom-stream watch    (started by start, runs until stop) while a stream is on, moves
+#                           new game windows onto BEDROOM (games open where they were last,
+#                           often a desk monitor); with no stream for a while (leaving
+#                           Moonlight without quitting never runs stop) lets the PC idle again
+#
+# Sunshine picks the screen by its place in Wayland's output list (output_name in
+# ~/.config/sunshine/sunshine.conf), so BEDROOM is made right after the desk monitors at
+# login and kept: it is then number 2 even when the living-room TV comes on later.
+# The Steam Controller talks to the PC through its dongle, so the stream is only picture
+# and sound; Steam handles the controller as at the desk.
+
+set -u
+OUT=BEDROOM
+STATE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bedroom-stream"
+IDLE_GIVE_BACK=900   # seconds without a stream before the watcher lets the PC idle again
+mkdir -p "$STATE"
+
+screen() {
+  # Only when missing: setting up an existing screen again makes Wayland announce it anew,
+  # and a stream starting just then doesn't find it and captures a desk monitor instead.
+  if ! hyprctl monitors all -j | jq -e --arg o "$OUT" 'any(.[]; .name == $o)' >/dev/null; then
+    hyprctl output create headless "$OUT" >/dev/null
+    # 1080p at scale 1, far from the desk monitors (also in monitors.lua, for reloads).
+    hyprctl eval "hl.monitor({ output = '$OUT', mode = '1920x1080@60', position = '8000x0', scale = 1 })" >/dev/null
+    sleep 1
+  fi
+}
+
+big_picture() {
+  hyprctl clients -j | jq -r '.[] | select(.title == "Steam Big Picture Mode") | .address' | head -1
+}
+
+busy() {
+  curl -s -m 3 http://127.0.0.1:47989/serverinfo | grep -q SUNSHINE_SERVER_BUSY
+}
+
+# Nobody touches the desk while someone plays from bed: no screensaver or lock on the game.
+# Remembers whether stay-awake was already on ("keep"), so giving back leaves that alone.
+take_idle() {
+  [ -f "$STATE/idle" ] && return
+  if omarchy toggle idle status | grep -q '"enabled":true'; then
+    echo keep > "$STATE/idle"
+  else
+    echo restore > "$STATE/idle"
+    omarchy toggle idle stay-awake >/dev/null
+  fi
+}
+
+give_back_idle() {
+  if [ "$(cat "$STATE/idle" 2>/dev/null)" = restore ]; then
+    omarchy toggle idle allow-idle >/dev/null
+  fi
+  rm -f "$STATE/idle"
+}
+
+# Windows that weren't there when the stream started go to BEDROOM. Steam's own dialogs
+# and library window stay where they are, like Couch Command's Game Night does.
+move_new_windows() {
+  local bed clients addr
+  bed=$(hyprctl monitors -j | jq --arg o "$OUT" '.[] | select(.name == $o) | .id')
+  [ -n "$bed" ] || return
+  clients=$(hyprctl clients -j) || return
+  for addr in $(jq -r '.[] | select(.mapped) | .address' <<<"$clients"); do
+    grep -qx "$addr" "$STATE/known" && continue
+    echo "$addr" >> "$STATE/known"
+    jq -e --arg a "$addr" --argjson bed "$bed" '.[] | select(.address == $a)
+        | (.class == "steam" and .title != "Steam Big Picture Mode") or .monitor == $bed' \
+        <<<"$clients" >/dev/null && continue
+    hyprctl dispatch "hl.dsp.window.move({ monitor = '$OUT', window = 'address:$addr' })" >/dev/null
+    hyprctl dispatch "hl.dsp.focus({ window = 'address:$addr' })" >/dev/null
+  done
+}
+
+# Steam brings Big Picture back as a small floating window when a game quits, and a
+# floating window can end up drawn over a full-screen game (a black box: Steam draws
+# nothing into Big Picture while a game runs). So on BEDROOM, Big Picture is tiled, which
+# keeps it behind a full-screen game, and full screen itself while it is alone there.
+fill_screen() {
+  local bed clients addr
+  bed=$(hyprctl monitors -j | jq --arg o "$OUT" '.[] | select(.name == $o) | .id')
+  [ -n "$bed" ] || return
+  clients=$(hyprctl clients -j) || return
+  addr=$(jq -r --argjson bed "$bed" '.[] | select(.mapped and .monitor == $bed
+      and .title == "Steam Big Picture Mode" and .floating) | .address' <<<"$clients" | head -1)
+  [ -n "$addr" ] && hyprctl dispatch "hl.dsp.window.float({ action = 'off', window = 'address:$addr' })" >/dev/null
+  addr=$(jq -r --argjson bed "$bed" '[.[] | select(.mapped and .monitor == $bed)]
+      | if length == 1 and .[0].title == "Steam Big Picture Mode" and .[0].fullscreen == 0
+        then .[0].address else empty end' <<<"$clients")
+  [ -n "$addr" ] || return
+  hyprctl dispatch "hl.dsp.window.fullscreen({ mode = 'fullscreen', action = 'set', window = 'address:$addr' })" >/dev/null
+}
+
+# Steam sends the controller to whatever it thinks is in front: the game, or Big Picture
+# (Steam button, its menu). Hyprland doesn't let Steam raise windows, so the two can
+# disagree: Big Picture gets the buttons while the game stays on screen, and the game
+# looks stuck. Steam logs each switch; show and focus whatever Steam just switched to.
+CTRL_LOG="$HOME/.local/share/Steam/logs/controller.txt"
+LAST_TARGET=""
+steam_target() {
+  grep -a 'Queueing activation for controller' "$CTRL_LOG" 2>/dev/null | tail -1 | grep -oE -- '-?[0-9]+$'
+}
+
+follow_steam() {
+  local target bed clients id show
+  target=$(steam_target)
+  [ -n "$target" ] && [ "$target" != "$LAST_TARGET" ] || return
+  LAST_TARGET=$target
+  case "$target" in 443510|413080|413090) return ;; esac   # Steam-button chord, desktop configs
+  [ "$target" -lt 0 ] && target=$((target + 4294967296))   # non-Steam games are logged signed
+  bed=$(hyprctl monitors -j | jq --arg o "$OUT" '.[] | select(.name == $o) | .id')
+  [ -n "$bed" ] || return
+  clients=$(hyprctl clients -j) || return
+  if [ "$target" = 769 ]; then
+    # Big Picture, only while a game shares the screen (alone, fill_screen has it).
+    jq -e --argjson bed "$bed" 'any(.[]; .mapped and .monitor == $bed and .class != "steam")' \
+      <<<"$clients" >/dev/null || return
+    show=$(jq -r --argjson bed "$bed" '.[] | select(.mapped and .monitor == $bed
+        and .title == "Steam Big Picture Mode") | .address' <<<"$clients" | head -1)
+  else
+    show=$(jq -r --argjson bed "$bed" --arg c "steam_app_$target" '
+        [.[] | select(.mapped and .monitor == $bed and .class != "steam")]
+        | (map(select(.class == $c)) + .)[0].address // empty' <<<"$clients")
+  fi
+  [ -n "$show" ] || return
+  hyprctl dispatch "hl.dsp.window.fullscreen({ mode = 'fullscreen', action = 'set', window = 'address:$show' })" >/dev/null
+  hyprctl dispatch "hl.dsp.focus({ window = 'address:$show' })" >/dev/null
+}
+
+start() {
+  screen
+  take_idle
+  touch "$STATE/session"
+  hyprctl clients -j | jq -r '.[].address' > "$STATE/known"
+  hyprctl dispatch "hl.dsp.focus({ monitor = '$OUT' })" >/dev/null
+  setsid steam steam://open/bigpicture </dev/null >/dev/null 2>&1 &
+  # Big Picture opens where Steam last had it, not on the focused screen: move it.
+  addr=""
+  for _ in $(seq 1 90); do
+    addr=$(big_picture)
+    [ -n "$addr" ] && break
+    sleep 0.5
+  done
+  if [ -n "$addr" ]; then
+    grep -qx "$addr" "$STATE/known" || echo "$addr" >> "$STATE/known"
+    hyprctl dispatch "hl.dsp.window.move({ monitor = '$OUT', window = 'address:$addr' })" >/dev/null
+    hyprctl dispatch "hl.dsp.focus({ window = 'address:$addr' })" >/dev/null
+  fi
+  if ! kill -0 "$(cat "$STATE/watch.pid" 2>/dev/null)" 2>/dev/null; then
+    setsid "$0" watch </dev/null >/dev/null 2>&1 &
+  fi
+  exit 0
+}
+
+stop() {
+  rm -f "$STATE/session" "$STATE/known"
+  if [ -n "$(big_picture)" ]; then
+    setsid steam steam://close/bigpicture </dev/null >/dev/null 2>&1 &
+  fi
+  give_back_idle
+  # Focus (and the mouse pointer) back on the biggest desk monitor.
+  desk=$(hyprctl monitors -j | jq -r --arg o "$OUT" '[.[] | select(.name != $o)] | max_by(.width) | .name // empty')
+  [ -n "$desk" ] && hyprctl dispatch "hl.dsp.focus({ monitor = '$desk' })" >/dev/null
+  exit 0
+}
+
+watch() {
+  local quiet=0
+  echo $$ > "$STATE/watch.pid"
+  trap 'rm -f "$STATE/watch.pid"' EXIT
+  LAST_TARGET=$(steam_target)   # only follow switches from now on
+  while [ -f "$STATE/session" ]; do
+    sleep 2
+    if busy; then
+      quiet=0
+      take_idle
+      move_new_windows
+      fill_screen
+      follow_steam
+    else
+      quiet=$((quiet + 2))
+      [ "$quiet" -ge "$IDLE_GIVE_BACK" ] && give_back_idle
+    fi
+  done
+}
+
+case "${1:-}" in
+  screen) screen ;;
+  start) start ;;
+  stop) stop ;;
+  watch) watch ;;
+  *) sed -n '2,16p' "$0"; exit 2 ;;
+esac

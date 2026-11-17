@@ -4,7 +4,14 @@ const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => document.querySelectorAll(sel);
 
 let state = null;
+let bed = null;
 let games = [];
+
+// Which room the remote drives: the living room (LG TV + Streamer + PC) or the
+// bedroom (onn box on the Roku TV). Remembered per phone.
+let room = "living";
+try { if (localStorage.getItem("cc_room") === "bedroom") room = "bedroom"; } catch { /* private mode */ }
+const bedroom = () => room === "bedroom";
 let pollTimer = 0;
 let lastJobAt = 0;
 
@@ -110,8 +117,13 @@ document.addEventListener("keydown", (e) => {
 
 async function refresh() {
   try {
-    state = await api("/api/state");
-    render();
+    if (bedroom()) {
+      bed = await api("/api/bedroom");
+      if (bedroom()) renderBedroom();
+    } else {
+      state = await api("/api/state");
+      if (!bedroom()) render();
+    }
   } catch (e) {
     if ($("#app").hidden) return;
     $("#status-dot").className = "dot";
@@ -123,7 +135,7 @@ async function refresh() {
 function schedule() {
   clearTimeout(pollTimer);
   if (document.hidden || $("#app").hidden) return;
-  const busy = state && state.job && state.job.running;
+  const busy = !bedroom() && state && state.job && state.job.running;
   pollTimer = setTimeout(refresh, busy ? 700 : 2500);
 }
 
@@ -153,6 +165,7 @@ function render() {
   const tv = state.tv || {};
   const on = tv.online && tv.power === "Active";
 
+  showRoom();
   $("#status-dot").className = on ? "dot on" : "dot";
   $("#status-text").textContent = on
     ? `TV on · ${tv.input ? inputName(tv.input) : "—"}`
@@ -202,13 +215,86 @@ function render() {
   }
 }
 
+// --- bedroom -----------------------------------------------------------------
+
+// Parts that belong to one room only.
+function showRoom() {
+  const bedOn = bedroom();
+  $$("#rooms button").forEach((b) => {
+    const mine = b.dataset.room === room;
+    b.classList.toggle("active", mine);
+    b.setAttribute("aria-pressed", String(mine));
+  });
+  $("#inputs").hidden = bedOn;
+  $("#bed-inputs").hidden = !bedOn || !(bed && bed.tv && bed.tv.keys);
+  if (!bedOn) $(".controls").classList.remove("solo");
+  $("#gn-pill").hidden = bedOn;
+  $("#apps-title").textContent = bedOn ? "Bedroom onn apps" : "Streamer apps";
+  $("#type-text").placeholder = bedOn ? "Type on the bedroom TV…" : "Type on the TV…";
+}
+
+function renderBedroom() {
+  showRoom();
+  const onn = bed.onn || {};
+  const tv = bed.tv || {};
+  const tvOn = tv.online && tv.power === "PowerOn";
+  const onnOn = onn.connected && onn.on === true;
+  const showing = onnOn && onn.appName ? onn.appName : "onn";
+  let text;
+  if (!onn.paired && !tv.online) text = "Bedroom: onn not paired yet";
+  else if (tvOn) text = tv.onOnn || !tv.app ? `Bedroom · ${showing}` : `Bedroom · ${tv.appName}`;
+  else if (tv.online) text = "Bedroom TV off";
+  else if (onn.connected) text = onnOn ? `Bedroom · ${showing}` : "Bedroom onn asleep";
+  else text = onn.error ? `Bedroom: ${onn.error}` : "Bedroom TV off";
+  const lit = tvOn || (!tv.online && onnOn);
+  $("#status-dot").className = lit ? "dot on" : "dot";
+  $("#status-text").textContent = text;
+
+  // The Roku TV doesn't report its volume, so the middle button is just mute.
+  const vol = $("#vol-read");
+  if (!vol.querySelector("svg")) vol.replaceChildren(speaker());
+  vol.classList.remove("muted");
+  $(".controls").classList.toggle("off", !lit);
+  $(".controls").classList.toggle("solo", !tv.keys);
+  $("#bed-inputs").hidden = !tv.keys;
+  $$("#bed-inputs button").forEach((b) => {
+    const isOnn = b.dataset.bedInput === "onn";
+    b.classList.toggle("active", !!tvOn && (isOnn ? !!tv.onOnn : !tv.onOnn && tv.appName === "Roku home"));
+  });
+}
+
+function speaker() {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", "M4 9h4l5-4v14l-5-4H4zM17 9a4 4 0 0 1 0 6");
+  svg.append(path);
+  return svg;
+}
+
+$$("#rooms button").forEach((b) => b.addEventListener("click", () => {
+  if (b.dataset.room === room) return;
+  buzz();
+  room = b.dataset.room;
+  try { localStorage.setItem("cc_room", room); } catch { /* private mode */ }
+  showRoom();
+  $("#status-text").textContent = "Connecting…";
+  $("#status-dot").className = "dot";
+  if (!bedroom()) $("#vol-read").textContent = "··";
+  loadApps();
+  refresh();
+}));
+
 // --- remote ------------------------------------------------------------------
 
 document.addEventListener("click", (e) => {
   const b = e.target.closest("[data-tv]");
-  if (b) act("/api/tv", { action: b.dataset.tv });
+  if (b) act(bedroom() ? "/api/bedroom/tv" : "/api/tv", { action: b.dataset.tv });
   const inp = e.target.closest("[data-input]");
   if (inp) act("/api/tv/input", { id: inp.dataset.input });
+  const bin = e.target.closest("[data-bed-input]");
+  if (bin) act("/api/bedroom/input", { id: bin.dataset.bedInput });
 });
 
 // D-pad keys repeat while held.
@@ -216,7 +302,7 @@ $$("[data-key]").forEach((b) => {
   let delay = 0, repeat = 0;
   const send = () => {
     buzz();
-    api("/api/tv/key", { key: b.dataset.key }).catch((e) => toast(e.message, true));
+    api(bedroom() ? "/api/bedroom/key" : "/api/tv/key", { key: b.dataset.key }).catch((e) => toast(e.message, true));
   };
   const stop = () => { clearTimeout(delay); clearInterval(repeat); };
   b.addEventListener("pointerdown", (e) => {
@@ -235,26 +321,35 @@ $("#type-form").addEventListener("submit", async (e) => {
   const input = $("#type-text");
   const text = input.value.trim();
   if (!text) return;
-  if (await act("/api/tv/type", { text }, "Sent to the TV")) input.value = "";
+  if (await act(bedroom() ? "/api/bedroom/type" : "/api/tv/type", { text }, "Sent to the TV")) input.value = "";
 });
 
 async function loadApps() {
   const box = $("#apps");
+  const forRoom = room;
   let apps = [];
+  let error = "";
   try {
-    apps = (await api("/api/apps")).apps || [];
-  } catch { /* shown as empty below */ }
+    const data = await api(forRoom === "bedroom" ? "/api/bedroom/apps" : "/api/apps");
+    apps = data.apps || [];
+    error = data.error || "";
+  } catch (e) { error = e.message; }
+  if (forRoom !== room) return;  // the room changed while this loaded
   if (!apps.length) {
     const p = document.createElement("p");
     p.className = "empty";
-    p.textContent = "No Streamer apps (is the TV Remote plugin loaded?)";
+    p.textContent = forRoom === "bedroom"
+      ? `No apps from the bedroom onn${error ? ` (${error})` : ""}`
+      : "No Streamer apps (is the TV Remote plugin loaded?)";
     box.replaceChildren(p);
     return;
   }
   box.replaceChildren(...apps.map((a) => {
     const b = document.createElement("button");
     b.textContent = a.name;
-    b.addEventListener("click", () => act("/api/tv/app", { name: a.name }, `Opening ${a.name}`));
+    b.addEventListener("click", () => forRoom === "bedroom"
+      ? act("/api/bedroom/app", { pkg: a.pkg }, `Opening ${a.name}`)
+      : act("/api/tv/app", { name: a.name }, `Opening ${a.name}`));
     return b;
   }));
 }
@@ -1105,6 +1200,7 @@ $$(".tabs button").forEach((b) => b.addEventListener("click", () => {
 function startApp() {
   $("#login").hidden = true;
   $("#app").hidden = false;
+  showRoom();
   refresh();
   loadApps();
   pollPeak();

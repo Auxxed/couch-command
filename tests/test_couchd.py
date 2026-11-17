@@ -8,6 +8,7 @@ audio or Peak.
 
 import glob
 import http.client
+import http.server
 import json
 import os
 import socket
@@ -836,6 +837,234 @@ LIGHT_ROUTES = [
     ("/api/peak/cycle", {"index": 0, "style": "spin", "colors": ["#ff0000", "#00ff00"], "tempo": 0.3, "inhale": False}),
     ("/api/peak/light", {"index": 0, "id": "aa11bb22cc33"}),
 ]
+
+
+# --- bedroom: onn box + Roku TV --------------------------------------------------------
+#
+# A fake bridge (atv.py logs what it is sent and reports a state, adb.py logs its
+# arguments), a fake adb that lists launcher apps, and a fake Roku ECP server on
+# localhost. The onn's address is from TEST-NET, so nothing can reach a real box.
+
+BRIDGE_DIR = os.path.join(TMP, "home", ".config/omarchy/plugins/auxxed.tvremote/bridge")
+FAKE_ADB = os.path.join(TMP, "fake-adb")
+ONN_LOG = os.path.join(TMP, "onn.log")
+
+
+def write_fake_bridge():
+    os.makedirs(BRIDGE_DIR, exist_ok=True)
+    with open(os.path.join(BRIDGE_DIR, "atv.py"), "w") as f:
+        f.write(f"""import json, sys
+print(json.dumps({{"event": "state", "connected": True, "error": "", "on": True,
+                  "app": "com.netflix.ninja", "volume": 0, "max": 0, "muted": False}}), flush=True)
+for line in sys.stdin:
+    with open({ONN_LOG!r}, "a") as log:
+        log.write("atv " + line)
+    if json.loads(line).get("op") == "quit":
+        break
+""")
+    with open(os.path.join(BRIDGE_DIR, "adb.py"), "w") as f:
+        f.write(f"""import json, sys
+with open({ONN_LOG!r}, "a") as log:
+    log.write("adb " + " ".join(sys.argv[1:]) + "\\n")
+print(json.dumps({{"ok": True}}))
+""")
+    with open(FAKE_ADB, "w") as f:
+        f.write("""#!/bin/sh
+case "$*" in
+  devices) printf 'List of devices attached\\n192.0.2.7:5555\\tdevice\\n' ;;
+  *query-activities*) printf 'com.netflix.ninja/.MainActivity\\ncom.spocky.projengmenu/.ui.home.MainActivity\\n'
+    printf 'tv.projectivy.plugin.wallpaperprovider.overflight/.Main\\ncom.esaba.downloader/.ui.MainActivity\\n'
+    printf 'flar2.homebutton/.MainActivity\\ncom.android.tv.settings/.MainSettings\\norg.smarttube.stable/com.liskovsoft.Splash\\n' ;;
+esac
+""")
+    os.chmod(FAKE_ADB, 0o755)
+    state = couchd.BEDROOM_STATE
+    os.makedirs(state, exist_ok=True)
+    with open(os.path.join(state, "atv.json"), "w") as f:
+        json.dump({"host": "192.0.2.7", "cert": "ab" * 32, "mac": "02:00:00:00:00:07"}, f)
+    open(os.path.join(state, "atv-cert.pem"), "w").close()
+
+
+class FakeRoku:
+    """Roku ECP: device-info, active-app and key presses (403 in Limited mode)."""
+
+    def __init__(self):
+        fake = self
+        self.mode, self.power, self.app, self.keys = "limited", "PowerOn", "tvinput.hdmi1", []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def reply(self, code, text=""):
+                body = text.encode()
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path == "/query/device-info":
+                    return self.reply(200, f"<device-info><serial-number>X1</serial-number>"
+                                           f"<user-device-name>Bed TV</user-device-name>"
+                                           f"<power-mode>{fake.power}</power-mode>"
+                                           f"<ecp-setting-mode>{fake.mode}</ecp-setting-mode></device-info>")
+                if self.path == "/query/active-app":
+                    if fake.app == "home":
+                        return self.reply(200, '<active-app><app id="562859" type="home">Roku Dynamic Menu</app></active-app>')
+                    return self.reply(200, f'<active-app><app id="{fake.app}" type="tvin">bedroom Onn 4k</app></active-app>')
+                self.reply(404)
+
+            def do_POST(self):
+                if fake.mode == "limited":
+                    return self.reply(403, "ECP command not allowed in Limited mode.")
+                fake.keys.append(self.path)
+                self.reply(200)
+
+        self.httpd = http.server.HTTPServer(("127.0.0.1", 0), H)
+        self.port = self.httpd.server_address[1]
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+
+
+class Bedroom(WebCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        write_fake_bridge()
+        cls.roku = FakeRoku()
+        cls.saved = couchd.ROKU_PORT, couchd.ADB_CANDIDATES
+        couchd.ROKU_PORT = cls.roku.port
+        couchd.ADB_CANDIDATES = (FAKE_ADB,)
+
+    @classmethod
+    def tearDownClass(cls):
+        with couchd.ONN.lock:
+            couchd.ONN.stop_locked()
+        couchd.ROKU_PORT, couchd.ADB_CANDIDATES = cls.saved
+        cls.roku.close()
+        super().tearDownClass()
+
+    def setUp(self):
+        super().setUp()
+        with couchd._cfg_lock:
+            cfg = couchd.load_config()
+            cfg["roku_host"] = "127.0.0.1"
+            cfg["bedroom_input"] = ""
+            couchd.save_config(cfg)
+        self.roku.mode, self.roku.power, self.roku.app = "limited", "PowerOn", "tvinput.hdmi1"
+        self.roku.keys.clear()
+        couchd._roku["at"] = 0.0
+        couchd._onn_apps["apps"] = []
+        open(ONN_LOG, "w").close()
+        self.cookie = self.login()
+
+    def post(self, path, body):
+        couchd._roku["at"] = 0.0
+        return self.request("POST", path, body, cookie=self.cookie)[:2]
+
+    def onn_log(self, want, seconds=3):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            with open(ONN_LOG) as f:
+                lines = f.read().splitlines()
+            if len(lines) >= want:
+                return lines
+            time.sleep(0.05)
+        with open(ONN_LOG) as f:
+            return f.read().splitlines()
+
+    def test_state_reports_tv_and_onn_and_learns_the_input(self):
+        status, body = self.request("GET", "/api/bedroom", cookie=self.cookie)[:2]
+        self.assertEqual(status, 200)
+        self.assertEqual(body["tv"]["power"], "PowerOn")
+        self.assertFalse(body["tv"]["keys"])
+        self.assertTrue(body["tv"]["onOnn"])  # the HDMI input the Roku calls "...onn..."
+        self.assertEqual(couchd.load_config()["bedroom_input"], "tvinput.hdmi1")
+        self.assertEqual(couchd.load_config()["roku_serial"], "X1")
+        for _ in range(40):
+            onn = self.request("GET", "/api/bedroom", cookie=self.cookie)[1]["onn"]
+            if onn["connected"]:
+                break
+            time.sleep(0.05)
+        self.assertTrue(onn["paired"])
+        self.assertEqual(onn["appName"], "Netflix")
+
+    def test_roku_home_is_named(self):
+        self.roku.app = "home"
+        tv = self.request("GET", "/api/bedroom", cookie=self.cookie)[1]["tv"]
+        self.assertEqual(tv["appName"], "Roku home")
+        self.assertFalse(tv["onOnn"])
+
+    def test_keys_go_to_the_onn(self):
+        self.assertEqual(self.post("/api/bedroom/key", {"key": "up"})[0], 200)
+        self.assertEqual(self.post("/api/bedroom/key", {"key": "ok"})[0], 200)
+        self.assertEqual(self.post("/api/bedroom/key", {"key": "explode"})[0], 400)
+        self.assertEqual(self.onn_log(2), ['atv {"op": "key", "key": "DPAD_UP"}',
+                                           'atv {"op": "key", "key": "DPAD_CENTER"}'])
+
+    def test_play_pause_goes_to_the_media_session(self):
+        self.assertEqual(self.post("/api/bedroom/key", {"key": "playpause"})[0], 200)
+        self.assertEqual(self.onn_log(1), ["adb media play-pause"])
+
+    def test_limited_tv_power_goes_over_cec_only(self):
+        status, body = self.post("/api/bedroom/tv", {"action": "power"})
+        self.assertEqual((status, body.get("power")), (200, "off"))  # it was on
+        self.assertEqual(self.onn_log(1), ['atv {"op": "key", "key": "SLEEP"}'])
+        self.assertEqual(self.roku.keys, [])
+
+    def test_limited_tv_volume_goes_through_the_onn(self):
+        self.assertEqual(self.post("/api/bedroom/tv", {"action": "up"})[0], 200)
+        self.assertEqual(self.post("/api/bedroom/tv", {"action": "mute"})[0], 200)
+        self.assertEqual(self.onn_log(2), ['atv {"op": "key", "key": "VOLUME_UP"}',
+                                           'atv {"op": "key", "key": "VOLUME_MUTE"}'])
+        self.assertEqual(self.roku.keys, [])
+        status, body = self.post("/api/bedroom/input", {"id": "onn"})
+        self.assertEqual(status, 400)
+        self.assertIn("Network access set to Default", body["error"])
+
+    def test_tv_that_takes_keys(self):
+        self.roku.mode = "default"
+        self.assertEqual(self.post("/api/bedroom/tv", {"action": "up"})[0], 200)
+        self.assertEqual(self.post("/api/bedroom/tv", {"action": "mute"})[0], 200)
+        self.request("GET", "/api/bedroom", cookie=self.cookie)  # learns HDMI 1
+        self.assertEqual(self.post("/api/bedroom/input", {"id": "roku"})[0], 200)
+        self.roku.app, self.roku.power = "home", "DisplayOff"
+        status, body = self.post("/api/bedroom/tv", {"action": "power"})
+        self.assertEqual((status, body.get("power")), (200, "on"))
+        self.assertEqual(self.roku.keys, ["/keypress/VolumeUp", "/keypress/VolumeMute", "/keypress/Home",
+                                          "/keypress/PowerOn", "/keypress/InputHDMI1"])
+        self.assertIn('atv {"op": "key", "key": "WAKEUP"}', self.onn_log(1))
+
+    def test_apps_hide_launchers_and_open_by_package(self):
+        status, body = self.request("GET", "/api/bedroom/apps", cookie=self.cookie)[:2]
+        self.assertEqual(status, 200)
+        self.assertEqual(body["apps"], [{"name": "Downloader", "pkg": "com.esaba.downloader"},
+                                        {"name": "Netflix", "pkg": "com.netflix.ninja"},
+                                        {"name": "SmartTube", "pkg": "org.smarttube.stable"}])
+        self.assertEqual(self.post("/api/bedroom/app", {"pkg": "com.netflix.ninja"})[0], 200)
+        self.assertEqual(self.post("/api/bedroom/app", {"pkg": "com.android.tv.settings"})[0], 400)
+        self.assertEqual(self.post("/api/bedroom/app", {"pkg": "x; reboot"})[0], 400)
+        self.assertEqual(self.onn_log(1), ["adb launch com.netflix.ninja"])
+
+    def test_typing(self):
+        self.assertEqual(self.post("/api/bedroom/type", {"text": "star wars"})[0], 200)
+        self.assertEqual(self.onn_log(1), ["adb text star wars"])
+
+    def test_needs_sign_in(self):
+        self.assertEqual(self.request("GET", "/api/bedroom")[0], 401)
+        self.assertEqual(self.request("POST", "/api/bedroom/key", {"key": "up"})[0], 401)
+
+
+class AppNames(unittest.TestCase):
+    def test_names(self):
+        self.assertEqual(couchd.app_name("com.netflix.ninja"), "Netflix")
+        self.assertEqual(couchd.app_name("com.example.coolapp"), "Example")
+        self.assertEqual(couchd.app_name("org.videolan.vlc"), "Videolan")
+        self.assertTrue(couchd.HIDDEN_APPS.match("dev.projectivy.blueprint.app"))
+        self.assertFalse(couchd.HIDDEN_APPS.match("com.netflix.ninja"))
 
 
 if __name__ == "__main__":

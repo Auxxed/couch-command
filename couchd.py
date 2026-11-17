@@ -18,6 +18,7 @@ State lives in $XDG_STATE_HOME/couch-command/config.json.
 
 import hashlib
 import hmac
+import http.client
 import http.server
 import ipaddress
 import json
@@ -59,7 +60,8 @@ AUDIO = {
     "tv": ("output:hdmi-stereo", "alsa_output.pci-0000_01_00.1.hdmi-stereo"),
     "desk": ("output:hdmi-stereo-extra2", "alsa_output.pci-0000_01_00.1.hdmi-stereo-extra2"),
 }
-DEFAULTS = {"pc_input": "HDMI_2", "streamer_input": "HDMI_1"}
+DEFAULTS = {"pc_input": "HDMI_2", "streamer_input": "HDMI_1",
+            "roku_host": "10.0.0.108", "bedroom_input": ""}
 KEYS = {"up", "down", "left", "right", "ok", "back", "home", "settings", "playpause", "next", "previous"}
 NOT_GAMES = re.compile(r"^(Proton|Steam Linux Runtime|Steamworks Common|SteamVR)|Redistributable", re.I)
 COOKIE = "cc_token"
@@ -1033,6 +1035,483 @@ def peak_route(path, data):
     return None
 
 
+# --- bedroom: the onn. 4K box on the Roku TV -----------------------------------------------
+#
+# The onn is a Google TV box like the living-room Streamer, so it is driven by the TV Remote
+# plugin's own bridge scripts (atv.py: remote protocol, adb.py: apps and typing), pointed at a
+# state folder of ours so its pairing never mixes with the Streamer's. The bar plugin knows
+# nothing about the onn; Couch Command is its only remote. Google TV boxes take one remote
+# connection at a time, so ours opens when a phone looks at the bedroom and closes after
+# BEDROOM_IDLE seconds without one, leaving the box free for the Google TV phone app.
+#
+# The Roku TV answers Roku's External Control Protocol (ECP) on port 8060. In its "Limited"
+# network mode (Settings > System > Advanced system settings > Control by mobile apps) it
+# still says whether it is on and what it shows, but refuses key presses (403). Then power
+# and volume go through the onn over HDMI-CEC: waking it wakes the TV, its sleep turns the
+# TV off, and its volume keys become <User Control Pressed> volume messages to the TV (the
+# onn's CEC volume control was switched on for this on 2026-11-16; the TV acknowledges
+# them). With Network access on Default the TV's power, volume and inputs are pressed
+# directly instead.
+
+BRIDGE = os.path.join(HOME, ".config/omarchy/plugins/auxxed.tvremote/bridge")
+BEDROOM_HOME = os.path.join(STATE_DIR, "bedroom")         # the bridge's XDG_STATE_HOME
+BEDROOM_STATE = os.path.join(BEDROOM_HOME, "auxxed.tvremote")
+BEDROOM_IDLE = 600
+ADB_CANDIDATES = ("/usr/bin/adb", os.path.join(HOME, ".local/share/android/platform-tools/adb"))
+ONN_KEYS = {
+    "up": "DPAD_UP", "down": "DPAD_DOWN", "left": "DPAD_LEFT", "right": "DPAD_RIGHT",
+    "ok": "DPAD_CENTER", "back": "BACK", "home": "HOME", "settings": "SETTINGS",
+    "playpause": "MEDIA_PLAY_PAUSE", "next": "MEDIA_NEXT", "previous": "MEDIA_PREVIOUS",
+}
+# Transport keys go to the playing app's media session (adb), like the plugin does for
+# the Streamer: some apps (SmartTube) ignore the remote protocol's media keys.
+ONN_MEDIA = {"playpause": "play-pause", "next": "next", "previous": "previous"}
+ONN_VOLUME = {"up": "VOLUME_UP", "down": "VOLUME_DOWN", "mute": "VOLUME_MUTE"}
+ROKU_PORT = 8060
+ROKU_VOLUME = {"up": "VolumeUp", "down": "VolumeDown", "mute": "VolumeMute"}
+# Launcher packages the box reports as its foreground app, and their names for people.
+KNOWN_APPS = {
+    "com.google.android.apps.tv.launcherx": "Home", "com.google.android.tvlauncher": "Home",
+    "com.spocky.projengmenu": "Projectivy", "com.android.vending": "Play Store",
+    "com.android.tv.settings": "Settings", "com.google.android.katniss": "Google Assistant",
+    "com.google.android.youtube.tv": "YouTube", "com.google.android.youtube.tvmusic": "YouTube Music",
+    "com.google.android.videos": "Google TV", "com.google.android.apps.youtube.kids": "YouTube Kids",
+    "com.netflix.ninja": "Netflix", "com.amazon.amazonvideo.livingroom": "Prime Video",
+    "com.disney.disneyplus": "Disney+", "com.wbd.stream": "Max", "com.hulu.livingroomplus": "Hulu",
+    "com.plexapp.android": "Plex", "com.spotify.tv.android": "Spotify", "tv.pluto.android": "Pluto TV",
+    "com.apple.atve.androidtv.appletv": "Apple TV", "com.peacocktv.peacockandroid": "Peacock",
+    "com.cbs.ott": "Paramount+", "com.google.android.play.games": "Play Games",
+    "org.smarttube.stable": "SmartTube", "com.stremio.one": "Stremio",
+    "com.esaba.downloader": "Downloader", "org.localsend.localsend_app": "LocalSend",
+    "com.nuvio.tv": "Nuvio",
+}
+# Launchers, launcher plugins and helpers: on the box, but nothing to open from the couch.
+HIDDEN_APPS = re.compile(r"^(com\.android\.tv\.settings|com\.google\.android\.(apps\.tv\.launcherx|tvlauncher|katniss"
+                         r"|play\.games)|com\.spocky\.projengmenu|tv\.projectivy\..*|dev\.projectivy\..*"
+                         r"|flar2\..*)$")
+
+GENERIC = {"com", "org", "net", "tv", "dev", "io", "ch", "app", "apps", "android", "google",
+           "stable", "one", "mobile", "atv", "androidtv", "ott"}
+
+
+def app_name(pkg):
+    """A package's name for people: known ones, else its brand segment."""
+    pkg = str(pkg or "")
+    if pkg in KNOWN_APPS:
+        return KNOWN_APPS[pkg]
+    for part in pkg.split("."):
+        if part and part.lower() not in GENERIC:
+            return part[:1].upper() + part[1:]
+    return pkg
+
+
+def bridge_env():
+    return {**os.environ, "XDG_STATE_HOME": BEDROOM_HOME}
+
+
+def onn_host():
+    try:
+        with open(os.path.join(BEDROOM_STATE, "atv.json")) as f:
+            host = json.load(f).get("host", "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+    return host if isinstance(host, str) and re.fullmatch(r"[0-9.]{7,15}", host) else ""
+
+
+def onn_paired():
+    return bool(onn_host()) and os.path.exists(os.path.join(BEDROOM_STATE, "atv-cert.pem"))
+
+
+class Onn:
+    """The onn's remote-protocol connection: atv.py serve, opened on demand."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.proc = None
+        self.state = {}
+        self.connected = False
+        self.error = ""
+        self.touched = 0.0
+        self.reaper = None
+
+    def ensure(self):
+        with self.lock:
+            self.touched = time.monotonic()
+            if self.proc and self.proc.poll() is None:
+                return
+            if not onn_paired():
+                raise RuntimeError("the bedroom onn isn't paired yet")
+            self.state, self.connected, self.error = {}, False, ""
+            self.proc = subprocess.Popen(
+                [sys.executable, "-I", os.path.join(BRIDGE, "atv.py"), "serve"], env=bridge_env(),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, bufsize=1, start_new_session=True)
+            threading.Thread(target=self.read, args=(self.proc,), daemon=True).start()
+            if not self.reaper:
+                self.reaper = threading.Thread(target=self.reap, daemon=True)
+                self.reaper.start()
+
+    def read(self, proc):
+        try:
+            for line in proc.stdout:
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                with self.lock:
+                    if proc is not self.proc:
+                        continue  # stopped: read on to the end so the pipe closes cleanly
+                    if ev.get("event") == "state":
+                        self.connected = bool(ev.get("connected"))
+                        self.error = str(ev.get("error") or "")[:160]
+                        for k in ("on", "app", "volume", "max", "muted", "model"):
+                            if k in ev:
+                                self.state[k] = ev[k]
+                    elif ev.get("event") == "result" and not ev.get("ok"):
+                        self.error = str(ev.get("error") or "")[:160]
+        finally:
+            proc.stdout.close()
+            with self.lock:
+                if proc is self.proc:
+                    self.connected = False  # the bridge ended on its own; the next look restarts it
+
+    def reap(self):
+        while True:
+            time.sleep(30)
+            with self.lock:
+                if self.proc and time.monotonic() - self.touched > BEDROOM_IDLE:
+                    self.stop_locked()
+
+    def stop_locked(self):
+        proc, self.proc = self.proc, None
+        self.connected = False
+        if not proc:
+            return
+        try:
+            proc.stdin.write('{"op":"quit"}\n')
+            proc.stdin.flush()
+            proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+        try:
+            proc.wait(3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+    def send(self, obj):
+        self.ensure()
+        with self.lock:
+            try:
+                self.proc.stdin.write(json.dumps(obj) + "\n")
+                self.proc.stdin.flush()
+            except (OSError, ValueError, AttributeError):
+                self.stop_locked()
+                raise RuntimeError("lost the bedroom onn, try again")
+
+    def key(self, name):
+        self.send({"op": "key", "key": name})
+
+    def status(self):
+        paired = onn_paired()
+        if paired:
+            try:
+                self.ensure()
+            except RuntimeError:
+                pass
+        with self.lock:
+            app = str(self.state.get("app") or "")
+            return {"paired": paired, "connected": self.connected, "on": self.state.get("on"),
+                    "app": app, "appName": app_name(app) if app else "", "error": self.error,
+                    "volume": self.state.get("volume"), "max": self.state.get("max"),
+                    "muted": self.state.get("muted")}
+
+
+ONN = Onn()
+
+
+def onn_bridge(*args, timeout=12):
+    """adb.py from the plugin, aimed at the onn. Returns its JSON answer."""
+    ok, out = run_env([sys.executable, "-I", os.path.join(BRIDGE, "adb.py"), *args], bridge_env(), timeout)
+    try:
+        result = json.loads(out.splitlines()[-1]) if out else {}
+    except ValueError:
+        result = {}
+    if not ok or not result.get("ok"):
+        raise RuntimeError(result.get("error") or "the bedroom onn didn't answer")
+    return result
+
+
+def run_env(cmd, env, timeout=10):
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, str(e)
+    return res.returncode == 0, res.stdout.strip()
+
+
+def onn_shell(*args, timeout=10):
+    """A fixed adb shell command on the onn (no phone text goes in here)."""
+    adb = next((p for p in ADB_CANDIDATES if os.access(p, os.X_OK)), "")
+    host = onn_host()
+    if not adb or not host:
+        raise RuntimeError("the bedroom onn isn't set up for adb")
+    target = f"{host}:5555"
+    ok, out = run([adb, "devices"])
+    if not re.search(rf"^{re.escape(target)}\s+device$", out, re.M):
+        run([adb, "connect", target], timeout=6)
+    ok, out = run([adb, "-s", target, "shell", *args], timeout)
+    if not ok:
+        raise RuntimeError("the bedroom onn didn't answer over adb")
+    return out
+
+
+_onn_apps = {"at": 0.0, "apps": []}
+
+
+def onn_apps(fresh=False):
+    """Apps on the onn's home screen (TV launcher entries), named, sorted."""
+    if not fresh and _onn_apps["apps"] and time.monotonic() - _onn_apps["at"] < 600:
+        return _onn_apps["apps"]
+    out = onn_shell("cmd", "package", "query-activities", "--brief", "-a", "android.intent.action.MAIN",
+                    "-c", "android.intent.category.LEANBACK_LAUNCHER")
+    pkgs = sorted({line.strip().split("/")[0] for line in out.splitlines()
+                   if re.fullmatch(r"\s*[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+\s*", line)})
+    apps = sorted(({"name": app_name(p), "pkg": p} for p in pkgs if not HIDDEN_APPS.match(p)),
+                  key=lambda a: a["name"].lower())
+    _onn_apps.update(at=time.monotonic(), apps=apps)
+    return apps
+
+
+# Roku TV over ECP
+
+def roku_call(host, method, path, timeout=2.5):
+    conn = http.client.HTTPConnection(host, ROKU_PORT, timeout=timeout)
+    try:
+        conn.request(method, path, body=b"" if method == "POST" else None)
+        res = conn.getresponse()
+        return res.status, res.read(65536).decode("utf-8", "replace")
+    finally:
+        conn.close()
+
+
+def xml_field(text, tag):
+    m = re.search(rf"<{tag}>([^<]*)</{tag}>", text)
+    return m.group(1).strip() if m else ""
+
+
+def roku_find(serial):
+    """The Roku TV with this serial number over SSDP, when its saved address went quiet."""
+    msg = ("M-SEARCH * HTTP/1.1\r\nHost: 239.255.255.250:1900\r\nMan: \"ssdp:discover\"\r\n"
+           "ST: roku:ecp\r\nMX: 1\r\n\r\n").encode()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(1.5)
+    try:
+        sock.sendto(msg, ("239.255.255.250", 1900))
+        end = time.monotonic() + 1.5
+        while time.monotonic() < end:
+            data, (ip, _) = sock.recvfrom(2048)
+            if serial and re.search(rf"USN:\s*uuid:roku:ecp:{re.escape(serial)}\b", data.decode("latin-1"), re.I):
+                return ip
+    except OSError:
+        pass
+    finally:
+        sock.close()
+    return ""
+
+
+_roku = {"at": 0.0, "searched": 0.0, "status": {}}
+
+
+def roku_status(cfg, max_age=1.5):
+    """Power and what the TV shows. A host that stops answering is looked for again
+    (SSDP, at most once a minute) by the serial number saved on first contact."""
+    if time.monotonic() - _roku["at"] < max_age:
+        return _roku["status"]
+    host = cfg.get("roku_host", "")
+    status = {"online": False}
+    try:
+        _, info = roku_call(host, "GET", "/query/device-info")
+        _, app = roku_call(host, "GET", "/query/active-app")
+    except (OSError, http.client.HTTPException):
+        info = ""
+        if cfg.get("roku_serial") and time.monotonic() - _roku["searched"] > 60:
+            _roku["searched"] = time.monotonic()
+            found = roku_find(cfg["roku_serial"])
+            if found and found != host:
+                with _cfg_lock:
+                    fresh = load_config()
+                    fresh["roku_host"] = found
+                    save_config(fresh)
+                cfg["roku_host"] = found
+                return roku_status(cfg, 0)
+    if info:
+        m = re.search(r'<app id="([^"]*)"([^>]*)>([^<]*)</app>', app)
+        home = not m or 'type="home"' in m.group(2)
+        status = {"online": True, "power": xml_field(info, "power-mode"),
+                  "name": xml_field(info, "user-device-name") or "Bedroom TV",
+                  "app": m.group(1) if m else "",
+                  "appName": "Roku home" if home else (m.group(3).strip() or m.group(1)),
+                  "keys": xml_field(info, "ecp-setting-mode").lower() not in ("limited", "disabled")}
+        serial = xml_field(info, "serial-number")
+        if serial and serial != cfg.get("roku_serial"):
+            with _cfg_lock:
+                fresh = load_config()
+                fresh["roku_serial"] = serial
+                save_config(fresh)
+    _roku.update(at=time.monotonic(), status=status)
+    return status
+
+
+def roku_key(cfg, key):
+    if not re.fullmatch(r"[A-Za-z0-9]{1,24}", key):
+        raise ValueError("bad Roku key")
+    try:
+        code, text = roku_call(cfg.get("roku_host", ""), "POST", f"/keypress/{key}")
+    except (OSError, http.client.HTTPException):
+        raise RuntimeError("the bedroom TV isn't answering")
+    _roku["at"] = 0.0
+    if code == 403:
+        raise RuntimeError("the bedroom TV refused that; set its Control by mobile apps > "
+                           "Network access to Default")
+    if code != 200:
+        raise RuntimeError(f"the bedroom TV answered {code}")
+
+
+def onn_input_key(cfg):
+    """The Roku key for the onn's HDMI port: tvinput.hdmi2 -> InputHDMI2."""
+    m = re.fullmatch(r"tvinput\.hdmi(\d)", cfg.get("bedroom_input", ""))
+    return f"InputHDMI{m.group(1)}" if m else ""
+
+
+def learn_onn_input(cfg, tv_state):
+    """The Roku labels an HDMI input with the name its device sends over HDMI-CEC, so the
+    input called "...onn..." is the onn's. Saved, so the TV can be put back on it."""
+    app = tv_state.get("app", "")
+    if (re.fullmatch(r"tvinput\.hdmi\d", app) and re.search(r"\bonn\b", tv_state.get("appName", ""), re.I)
+            and app != cfg.get("bedroom_input")):
+        with _cfg_lock:
+            fresh = load_config()
+            fresh["bedroom_input"] = app
+            save_config(fresh)
+        cfg["bedroom_input"] = app
+
+
+def bedroom_state(cfg):
+    tv_state = dict(roku_status(cfg))
+    learn_onn_input(cfg, tv_state)
+    onn = ONN.status()
+    tv_state["onOnn"] = bool(tv_state.get("app")) and tv_state.get("app") == cfg.get("bedroom_input")
+    return {"onn": onn, "tv": tv_state}
+
+
+def bedroom_power(cfg, action):
+    """The TV and the onn together. On: wake the onn (over HDMI-CEC that turns the TV on
+    and onto the onn) and, when the TV takes key presses, also turn it on directly and
+    put it on the onn. Off: the onn sleeps (its HDMI-CEC standby turns the TV off), and a
+    TV that takes key presses is turned off directly too."""
+    tv_state = roku_status(cfg, 0)
+    keys = tv_state.get("online") and tv_state.get("keys")
+    if action == "power":
+        on = tv_state.get("power") == "PowerOn" if tv_state.get("online") else bool(ONN.status().get("on"))
+        action = "off" if on else "on"
+    errors = []
+    try:
+        ONN.key("WAKEUP" if action == "on" else "SLEEP")
+    except RuntimeError as e:
+        errors.append(str(e))
+    if keys:
+        try:
+            if action == "on":
+                roku_key(cfg, "PowerOn")
+                if onn_input_key(cfg) and tv_state.get("app") != cfg.get("bedroom_input"):
+                    time.sleep(1.0)
+                    roku_key(cfg, onn_input_key(cfg))
+            else:
+                roku_key(cfg, "PowerOff")
+        except RuntimeError as e:
+            errors.append(str(e))
+    if len(errors) == (2 if keys else 1):
+        raise RuntimeError(errors[0])
+    return action
+
+
+def bedroom_volume(cfg, action):
+    """The TV's own volume: pressed over ECP when the TV takes key presses, else the onn's
+    volume keys, which the onn sends to the TV over HDMI-CEC (it outputs HDMI at full
+    volume itself, so this only works with its CEC volume control on)."""
+    tv_state = roku_status(cfg)
+    if tv_state.get("online") and tv_state.get("keys"):
+        try:
+            return roku_key(cfg, ROKU_VOLUME[action])
+        except RuntimeError:
+            pass
+    ONN.key(ONN_VOLUME[action])
+
+
+def bedroom_key(name):
+    if name in ONN_MEDIA:
+        try:
+            onn_bridge("media", ONN_MEDIA[name], timeout=6)
+            return
+        except RuntimeError:
+            pass
+    ONN.key(ONN_KEYS[name])
+
+
+def bedroom_route(path, data):
+    with _cfg_lock:
+        cfg = load_config()
+    if path == "/api/bedroom/tv":
+        act = data.get("action")
+        if act in ("power", "on", "off"):
+            return {"power": bedroom_power(cfg, act)}
+        if act in ROKU_VOLUME:
+            bedroom_volume(cfg, act)
+            return {}
+        raise ValueError("unknown bedroom TV action")
+    if path == "/api/bedroom/input":
+        # "onn": the TV to the onn's HDMI port (and the onn awake); "roku": the Roku home screen.
+        if not roku_status(cfg).get("keys"):
+            raise RuntimeError("the bedroom TV only takes inputs from the phone with Control by "
+                               "mobile apps > Network access set to Default")
+        if data.get("id") == "onn":
+            if not onn_input_key(cfg):
+                raise RuntimeError("which HDMI port the onn is on isn't known yet")
+            try:
+                ONN.key("WAKEUP")
+            except RuntimeError:
+                pass
+            roku_key(cfg, onn_input_key(cfg))
+        elif data.get("id") == "roku":
+            roku_key(cfg, "Home")
+        else:
+            raise ValueError("bedroom inputs are onn and roku")
+        return {}
+    if path == "/api/bedroom/key":
+        if data.get("key") not in ONN_KEYS:
+            raise ValueError("unknown key")
+        bedroom_key(data["key"])
+        return {}
+    if path == "/api/bedroom/app":
+        pkg = str(data.get("pkg", ""))
+        if pkg not in {a["pkg"] for a in onn_apps()}:
+            raise ValueError("no such app on the onn")
+        onn_bridge("launch", pkg)
+        return {"launched": app_name(pkg)}
+    if path == "/api/bedroom/type":
+        text = str(data.get("text", ""))[:200]
+        if text:
+            try:
+                onn_bridge("text", text)
+            except RuntimeError:
+                ONN.send({"op": "text", "text": text})  # typing over the remote protocol
+        return {}
+    return None
+
+
 # --- theme -----------------------------------------------------------------------------
 
 def theme_css():
@@ -1179,6 +1658,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/api/games":
             games = [{k: g[k] for k in ("id", "name", "source")} | {"art": bool(g["art"])} for g in all_games()]
             return self.json({"ok": True, "games": games})
+        if path == "/api/bedroom":
+            with _cfg_lock:
+                cfg = load_config()
+            return self.json({"ok": True, **bedroom_state(cfg)})
+        if path == "/api/bedroom/apps":
+            try:
+                return self.json({"ok": True, "apps": onn_apps("fresh" in urllib.parse.urlsplit(self.path).query)})
+            except RuntimeError as e:
+                return self.json({"ok": False, "apps": [], "error": str(e)})
         if path == "/api/apps":
             try:
                 return self.json({"ok": True, "apps": json.loads(tv("apps"))})
@@ -1318,6 +1806,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not JOB.start("Back to desk", back_to_desk(cfg, bool(data.get("tvOff")))):
                 raise RuntimeError("already busy with " + JOB.snapshot()["name"])
             return {}
+        if path.startswith("/api/bedroom/"):
+            return bedroom_route(path, data)
         # The Peak: profile, stop and lights. There is no route that heats it.
         if path.startswith("/api/peak/"):
             return peak_route(path, data)

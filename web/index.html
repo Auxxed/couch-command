@@ -50,10 +50,18 @@
     <main>
       <!-- Remote -->
       <section class="tab" id="tab-remote">
+        <div class="segmented rooms" id="rooms" aria-label="Room">
+          <button data-room="living" aria-pressed="true">Living room</button>
+          <button data-room="bedroom" aria-pressed="false">Bedroom</button>
+        </div>
         <div class="controls">
           <div class="segmented" id="inputs">
             <button data-input="streamer">Streamer</button>
             <button data-input="pc">PC</button>
+          </div>
+          <div class="segmented" id="bed-inputs" hidden>
+            <button data-bed-input="onn">onn</button>
+            <button data-bed-input="roku">Roku</button>
           </div>
           <div class="volume">
             <button data-tv="down" aria-label="Volume down"><svg viewBox="0 0 24 24"><path d="M6 12h12"/></svg></button>
@@ -83,7 +91,7 @@
           <button type="submit">Send</button>
         </form>
 
-        <h3>Streamer apps</h3>
+        <h3 id="apps-title">Streamer apps</h3>
         <div class="apps" id="apps"></div>
 
         <!-- Puffco Peak through QuickPuff: shows only while QuickPuff runs. No heat button, by design. -->

@@ -1,6 +1,6 @@
 # Couch Command
 
-A phone remote for the living room, served from the PC on the home network.
+A phone remote for the living room and the bedroom, served from the PC on the home network.
 
 - **Remote:** LG TV power, volume, inputs, d-pad and typing. Streamer app buttons.
   Everything goes through the `auxxed.tvremote` bar plugin (`omarchy-shell tv ...`),
@@ -11,6 +11,38 @@ A phone remote for the living room, served from the PC on the home network.
   moves sound to the TV and opens the game (or Big Picture) there.
   **Back to desk** reverses it and switches the TV back to the Streamer.
 - **Peak:** a Puffco Peak card under the Streamer apps, when QuickPuff runs on the PC (see below).
+- **Bedroom:** the switch at the top of the Remote tab moves the whole remote to the bedroom's
+  onn. 4K Plus on the Hisense Roku TV (see below). The phone remembers which room it was on.
+
+## Bedroom
+
+The onn is a Google TV box like the Streamer, driven with the TV Remote plugin's own bridge
+scripts (`atv.py` for keys and state, `adb.py` for apps, typing and play/pause), pointed at
+`$XDG_STATE_HOME/couch-command/bedroom/auxxed.tvremote/` so its pairing never mixes with the
+Streamer's. The bar plugin doesn't know the onn. The connection opens when a phone shows the
+bedroom and closes after 10 idle minutes, which leaves the box free for the Google TV phone app.
+
+- **Power** wakes or sleeps the onn; over HDMI-CEC that turns the Roku TV on (onto the onn) or off.
+- **D-pad, back, home, settings, typing, apps** go to the onn. Apps are its home-screen apps,
+  minus launchers, launcher plugins and helpers (`HIDDEN_APPS`).
+- **Volume** goes to the TV. In the Roku's **Limited** network mode (it reports power and input
+  but refuses key presses with 403) the onn sends it over HDMI-CEC as <User Control Pressed>
+  volume messages. That needs the onn's CEC volume control on (it was off; switched on 2026-11-16 with
+  `adb shell cmd hdmi_control cec_setting set volume_control_enabled 1`), since the onn itself
+  sends HDMI at full volume.
+- **The onn/Roku input buttons** show only when the TV takes key presses over ECP (port 8060):
+  on the TV, Settings > System > Advanced system settings > Control by mobile apps >
+  Network access: **Default**. Then power and volume are pressed on the TV directly too.
+  Without them, waking the onn (or Home on it) switches the TV to it over HDMI-CEC.
+- The Roku is found by address (`roku_host` in config.json) and, if that goes quiet, by its serial
+  over SSDP. The HDMI port the Roku names after the onn ("bedroom Onn 4k") is saved as `bedroom_input`.
+
+Pairing again (a code shows on the bedroom TV; adb must already be allowed there):
+
+```sh
+XDG_STATE_HOME=~/.local/state/couch-command/bedroom \
+  python3 -I ~/.config/omarchy/plugins/auxxed.tvremote/bridge/atv.py pair 10.0.0.187
+```
 
 ## Peak
 
