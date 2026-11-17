@@ -1554,6 +1554,13 @@ class Limiter:
 LIMITER = Limiter()
 
 
+# Tailscale hands out addresses from the carrier-grade NAT block, which Python
+# does not count as private. The PC sits behind the home router with no port
+# forwarded, so these can only arrive over the tailnet.
+TAILNET_V4 = ipaddress.ip_network("100.64.0.0/10")
+TAILNET_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+
+
 def private(ip):
     try:
         addr = ipaddress.ip_address(ip)
@@ -1561,7 +1568,8 @@ def private(ip):
         return False
     if getattr(addr, "ipv4_mapped", None):
         addr = addr.ipv4_mapped
-    return addr.is_private or addr.is_loopback
+    tailnet = TAILNET_V4 if addr.version == 4 else TAILNET_V6
+    return addr.is_private or addr.is_loopback or addr in tailnet
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
