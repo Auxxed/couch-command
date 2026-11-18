@@ -1146,6 +1146,65 @@ class Switchboard(WebCase):
         self.assertIn("isn't installed", body["error"])
 
 
+class Recap(WebCase):
+    def setUp(self):
+        super().setUp()
+        self.cookie = self.login()
+        self.saved = couchd.RECAP
+        couchd.RECAP = os.path.join(TMP, "recap", "latest.html")
+        os.makedirs(os.path.dirname(couchd.RECAP), exist_ok=True)
+
+    def tearDown(self):
+        if os.path.exists(couchd.RECAP):
+            os.remove(couchd.RECAP)
+        couchd.RECAP = self.saved
+
+    def get(self, cookie=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        c.request("GET", "/api/recap", headers={"Cookie": self.cookie if cookie is None else cookie})
+        r = c.getresponse()
+        body = r.read()
+        c.close()
+        return r.status, body, r.getheader("Content-Type"), r.getheader("Content-Security-Policy")
+
+    def test_never_the_real_one(self):
+        self.assertTrue(self.saved.startswith(os.environ["HOME"]), self.saved)
+
+    def test_serves_the_page_sandboxed(self):
+        with open(couchd.RECAP, "w") as f:
+            f.write("<!doctype html><title>Build Log</title><script>1</script>")
+        status, body, ctype, csp = self.get()
+        self.assertEqual(status, 200)
+        self.assertIn(b"Build Log", body)
+        self.assertTrue(ctype.startswith("text/html"))
+        # Opaque origin: the page's own script can never call this app's API.
+        self.assertTrue(csp.startswith("sandbox allow-scripts;"), csp)
+        self.assertNotIn("allow-same-origin", csp)
+        self.assertIn("default-src 'none'", csp)  # no fetch/XHR anywhere
+
+    def test_needs_sign_in(self):
+        with open(couchd.RECAP, "w") as f:
+            f.write("<p>private</p>")
+        status, body, _, _ = self.get(cookie="")
+        self.assertEqual(status, 401)
+        self.assertNotIn(b"private", body)
+
+    def test_missing_page_explains(self):
+        status, body, ctype, csp = self.get()
+        self.assertEqual(status, 404)
+        self.assertIn(b"Sunday", body)
+        self.assertTrue(csp.startswith("sandbox"))
+
+    def test_too_big(self):
+        with open(couchd.RECAP, "wb") as f:
+            f.truncate(couchd.RECAP_MAX + 1)
+        self.assertEqual(self.get()[0], 413)
+
+    def test_app_links_it(self):
+        with open(os.path.join(couchd.WEB, "index.html")) as f:
+            self.assertIn('href="/api/recap"', f.read())
+
+
 class AppNames(unittest.TestCase):
     def test_names(self):
         self.assertEqual(couchd.app_name("com.netflix.ninja"), "Netflix")

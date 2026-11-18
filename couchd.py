@@ -145,6 +145,15 @@ def detach(cmd):
 SWITCHBOARD = os.environ.get("COUCH_SWITCHBOARD") or os.path.expanduser(
     "~/.config/omarchy/plugins/auxxed.switchboard/bridge/switchboard.py")
 
+# The weekly Build Log (~/Work/weekly-recap, a Sunday timer writes it). Served
+# behind sign-in, sandboxed: the page runs its own inline script and fonts, and
+# the sandbox gives it an opaque origin, so it can never call this app's API.
+RECAP = os.environ.get("COUCH_RECAP") or os.path.expanduser("~/Work/weekly-recap/out/latest.html")
+RECAP_MAX = 8 * 1024 * 1024
+RECAP_CSP = ("sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; "
+             "style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
+             "img-src data:; frame-ancestors 'none'")
+
 
 def switchboard(*args, timeout=10):
     """Run the Switchboard bridge; returns its first JSON line (a dict)."""
@@ -1641,7 +1650,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     # responses
 
-    def send(self, code, body=b"", ctype="application/json", headers=()):
+    def send(self, code, body=b"", ctype="application/json", headers=(), csp=None):
         if isinstance(body, str):
             body = body.encode()
         self.send_response(code)
@@ -1650,7 +1659,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy",
+        self.send_header("Content-Security-Policy", csp or
                          "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
                          "connect-src 'self'; frame-ancestors 'none'")
         for k, v in headers:
@@ -1736,6 +1745,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.json({"ok": False, "apps": [], "error": str(e)})
         if path == "/api/switchboard":
             return self.json({"ok": True, **switchboard_info()})
+        if path == "/api/recap":
+            return self.recap()
         if path == "/api/apps":
             try:
                 return self.json({"ok": True, "apps": json.loads(tv("apps"))})
@@ -1883,6 +1894,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path.startswith("/api/peak/"):
             return peak_route(path, data)
         return None
+
+    def recap(self):
+        try:
+            if os.path.getsize(RECAP) > RECAP_MAX:
+                return self.error(413, "the Build Log is too big to send")
+            with open(RECAP, "rb") as f:
+                data = f.read(RECAP_MAX + 1)
+        except OSError:
+            return self.send(404, "<!doctype html><meta charset=utf-8><title>Build Log</title>"
+                             "<p>No Build Log yet. It is made every Sunday evening.</p>",
+                             "text/html; charset=utf-8", csp=RECAP_CSP)
+        return self.send(200, data, "text/html; charset=utf-8", csp=RECAP_CSP)
 
     def static(self, path):
         if path in ("", "/"):
