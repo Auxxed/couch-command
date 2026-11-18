@@ -94,6 +94,18 @@
         <h3 id="apps-title">Streamer apps</h3>
         <div class="apps" id="apps"></div>
 
+        <!-- Switchboard: type (or dictate with the keyboard's mic) anything the desk can do.
+             Shows only when the PC has the Switchboard plugin. -->
+        <section id="say" hidden>
+          <h3>Tell the desk</h3>
+          <form class="type say" id="say-form" autocomplete="off">
+            <input id="say-text" type="text" placeholder="Movie night, lights purple…" maxlength="300" enterkeyhint="send" autocapitalize="off">
+            <button type="submit" id="say-send">Do it</button>
+          </form>
+          <div class="say-chips" id="say-chips"></div>
+          <p class="say-reply" id="say-reply" aria-live="polite" hidden></p>
+        </section>
+
         <!-- Puffco Peak through QuickPuff: shows only while QuickPuff runs. No heat button, by design. -->
         <section class="peak" id="peak" hidden>
           <h3 id="peak-title">Peak</h3>

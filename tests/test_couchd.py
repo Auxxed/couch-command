@@ -1059,6 +1059,90 @@ class Bedroom(WebCase):
         self.assertEqual(self.request("POST", "/api/bedroom/key", {"key": "up"})[0], 401)
 
 
+# Fake Switchboard bridge: logs what it was asked and as whom, answers like the real one.
+SB_LOG = os.path.join(TMP, "switchboard.log")
+FAKE_SB = os.path.join(TMP, "switchboard.py")
+with open(FAKE_SB, "w") as f:
+    f.write("""import json, os, sys
+with open(LOG, "a") as log:
+    log.write(json.dumps({"args": sys.argv[1:], "via": os.environ.get("SWITCHBOARD_VIA")}) + "\\n")
+cmd, text = sys.argv[1], " ".join(sys.argv[2:])
+if cmd == "commands":
+    print(json.dumps({"groups": [], "routines": [{"name": "movie night", "steps": ["tv on"]},
+        {"name": " good night ", "steps": []}, "junk", {"name": 5}, {"name": ""}]}))
+elif cmd == "quiet" and text == "nope":
+    print(json.dumps({"ok": False, "reply": "I don't know how to do that yet."}))
+elif cmd == "quiet" and text != "silent":
+    print("warming up")
+    print(json.dumps({"ok": True, "reply": "Did: " + text}))
+""".replace("LOG", repr(SB_LOG)))
+
+
+class Switchboard(WebCase):
+    def setUp(self):
+        super().setUp()
+        self.cookie = self.login()
+        self.saved = couchd.SWITCHBOARD
+        couchd.SWITCHBOARD = FAKE_SB
+        open(SB_LOG, "w").close()
+
+    def tearDown(self):
+        couchd.SWITCHBOARD = self.saved
+
+    def calls(self):
+        with open(SB_LOG) as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    def say(self, text, **kw):
+        return self.request("POST", "/api/say", {"text": text}, kw.get("cookie", self.cookie), kw.get("header", True))[:2]
+
+    def test_never_the_real_one(self):
+        self.assertTrue(self.saved.startswith(os.environ["HOME"]), self.saved)
+
+    def test_say_runs_quiet_as_the_phone(self):
+        status, body = self.say("  lights\npurple ")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"ok": True, "reply": "Did: lights purple", "done": True})
+        self.assertEqual(self.calls(), [{"args": ["quiet", "lights purple"], "via": "phone"}])
+
+    def test_say_not_understood(self):
+        status, body = self.say("nope")
+        self.assertEqual(status, 200)
+        self.assertFalse(body["done"])
+        self.assertEqual(body["reply"], "I don't know how to do that yet.")
+
+    def test_say_needs_text_sign_in_and_header(self):
+        self.assertEqual(self.say("   ")[0], 400)
+        self.assertEqual(self.say("tv off", cookie="")[0], 401)
+        self.assertEqual(self.say("tv off", header=False)[0], 403)
+        self.assertEqual(self.calls(), [])
+
+    def test_say_caps_length(self):
+        self.say("x" * 1000)
+        self.assertEqual(len(self.calls()[0]["args"][1]), 300)
+
+    def test_say_without_an_answer(self):
+        status, body = self.say("silent")
+        self.assertEqual(status, 400)
+        self.assertIn("didn't answer", body["error"])
+
+    def test_routines_for_buttons(self):
+        status, body, _ = self.request("GET", "/api/switchboard", cookie=self.cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"ok": True, "available": True, "routines": ["movie night", "good night"]})
+        self.assertEqual(self.calls()[0]["args"], ["commands"])
+        self.assertEqual(self.request("GET", "/api/switchboard")[0], 401)
+
+    def test_not_installed(self):
+        couchd.SWITCHBOARD = os.path.join(TMP, "missing.py")
+        status, body, _ = self.request("GET", "/api/switchboard", cookie=self.cookie)
+        self.assertEqual(status, 200)
+        self.assertFalse(body["available"])
+        status, body = self.say("tv off")
+        self.assertEqual(status, 400)
+        self.assertIn("isn't installed", body["error"])
+
+
 class AppNames(unittest.TestCase):
     def test_names(self):
         self.assertEqual(couchd.app_name("com.netflix.ninja"), "Netflix")

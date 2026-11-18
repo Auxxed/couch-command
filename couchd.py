@@ -136,6 +136,65 @@ def detach(cmd):
                      stderr=subprocess.DEVNULL, start_new_session=True)
 
 
+# --- Switchboard ------------------------------------------------------------------------
+# The desk's command layer (the auxxed.switchboard Omarchy plugin). The phone sends what was
+# typed or dictated ("movie night", "lights purple", "how's the internet"); Switchboard
+# matches it against its own phrase table and does it through the same plugins this
+# server uses. It runs "quiet" from here: the answer comes back to the phone and the
+# desk doesn't speak up.
+SWITCHBOARD = os.environ.get("COUCH_SWITCHBOARD") or os.path.expanduser(
+    "~/.config/omarchy/plugins/auxxed.switchboard/bridge/switchboard.py")
+
+
+def switchboard(*args, timeout=10):
+    """Run the Switchboard bridge; returns its first JSON line (a dict)."""
+    if not os.path.isfile(SWITCHBOARD):
+        raise RuntimeError("Switchboard isn't installed on the PC")
+    env = {**os.environ, "SWITCHBOARD_VIA": "phone"}
+    try:
+        res = subprocess.run(["/usr/bin/python3", "-I", SWITCHBOARD, *args], capture_output=True,
+                             text=True, timeout=timeout, env=env, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("Switchboard took too long")
+    except OSError as e:
+        raise RuntimeError(f"couldn't start Switchboard: {e}")
+    for line in (res.stdout or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            out = json.loads(line)
+        except ValueError:
+            break
+        if isinstance(out, dict):
+            return out
+        break
+    raise RuntimeError("Switchboard didn't answer")
+
+
+def switchboard_say(text):
+    text = re.sub(r"[\x00-\x1f]+", " ", str(text)).strip()[:300]
+    if not text:
+        raise ValueError("say something first")
+    # Long enough for a request Claude has to read, or a routine with a few steps.
+    rec = switchboard("quiet", text, timeout=45)
+    return {"reply": str(rec.get("reply") or "")[:500], "done": rec.get("ok") is True}
+
+
+def switchboard_info():
+    """Whether Switchboard is there, and its routines for one-tap buttons."""
+    try:
+        cat = switchboard("commands", timeout=8)
+    except RuntimeError as e:
+        return {"available": False, "routines": [], "error": str(e)}
+    names = []
+    for r in cat.get("routines") or []:
+        name = r.get("name") if isinstance(r, dict) else None
+        if isinstance(name, str) and name.strip():
+            names.append(name.strip()[:40])
+    return {"available": True, "routines": names[:12]}
+
+
 def tv(*args, timeout=5):
     ok, out = run(["omarchy-shell", "tv", *map(str, args)], timeout)
     if not ok:
@@ -1675,6 +1734,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.json({"ok": True, "apps": onn_apps("fresh" in urllib.parse.urlsplit(self.path).query)})
             except RuntimeError as e:
                 return self.json({"ok": False, "apps": [], "error": str(e)})
+        if path == "/api/switchboard":
+            return self.json({"ok": True, **switchboard_info()})
         if path == "/api/apps":
             try:
                 return self.json({"ok": True, "apps": json.loads(tv("apps"))})
@@ -1797,6 +1858,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise ValueError("no such game")
             launch_game(game)
             return {"launched": game["name"]}
+        if path == "/api/say":
+            return switchboard_say(data.get("text", ""))
         if path == "/api/gamenight":
             game = None
             if data.get("id"):

@@ -1195,6 +1195,57 @@ $$(".tabs button").forEach((b) => b.addEventListener("click", () => {
   if (b.dataset.tab === "games") loadGames();
 }));
 
+// --- tell the desk (Switchboard) ---------------------------------------------
+
+async function loadSay() {
+  try {
+    const data = await api("/api/switchboard");
+    $("#say").hidden = !data.available;
+    $("#say-chips").replaceChildren(...(data.routines || []).map((name) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = name;
+      b.addEventListener("click", () => say(name));
+      return b;
+    }));
+  } catch {
+    $("#say").hidden = true;
+  }
+}
+
+let saying = false;
+async function say(text) {
+  text = String(text || "").trim();
+  if (!text || saying) return;
+  saying = true;
+  buzz();
+  const send = $("#say-send");
+  const reply = $("#say-reply");
+  send.disabled = true;
+  reply.hidden = false;
+  reply.classList.remove("bad");
+  reply.textContent = "On it…";
+  try {
+    const data = await api("/api/say", { text });
+    reply.textContent = data.reply || "Done.";
+    reply.classList.toggle("bad", !data.done);
+    if (data.done) $("#say-text").value = "";
+    setTimeout(refresh, 250);
+    loadSay(); // a request can teach or forget a routine
+  } catch (e) {
+    reply.textContent = e.message;
+    reply.classList.add("bad");
+  } finally {
+    saying = false;
+    send.disabled = false;
+  }
+}
+
+$("#say-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  say($("#say-text").value);
+});
+
 // --- start -------------------------------------------------------------------
 
 function startApp() {
@@ -1203,6 +1254,7 @@ function startApp() {
   showRoom();
   refresh();
   loadApps();
+  loadSay();
   pollPeak();
 }
 
