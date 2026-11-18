@@ -6,11 +6,13 @@ fake QuickPuff daemon on a temp socket; nothing touches the real TV, display,
 audio or Peak.
 """
 
+import atexit
 import glob
 import http.client
 import http.server
 import json
 import os
+import shutil
 import socket
 import struct
 import sys
@@ -20,6 +22,7 @@ import time
 import unittest
 
 TMP = tempfile.mkdtemp(prefix="couch-test-")
+atexit.register(shutil.rmtree, TMP, True)  # don't leave a state dir in /tmp per run
 os.environ["XDG_STATE_HOME"] = os.path.join(TMP, "state")
 os.environ["HOME"] = os.path.join(TMP, "home")
 # Never the real Peak: couchd reads this before anything else can run.
