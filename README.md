@@ -2,7 +2,8 @@
 
 A phone remote for the living room and the bedroom, served from the PC on the home network.
 
-- **Remote:** LG TV power, volume, inputs, d-pad and typing. Streamer app buttons.
+- **Remote:** LG TV power, volume, inputs (Streamer, PC, PS5), d-pad and typing. Streamer app buttons.
+  Streamer and PS5 take the PC off the TV, as does the TV going to either one by itself.
   Everything goes through the `auxxed.tvremote` bar plugin (`omarchy-shell tv ...`),
   so the TV and Streamer each keep a single connection.
 - **Games:** Steam games, Steam shortcuts (non-Steam games) and Lutris, newest played first.
@@ -143,6 +144,9 @@ In `~/.local/state/couch-command/config.json`:
 
 - `pc_input`: the TV input the PC is on (`HDMI_2`).
 - `streamer_input`: the TV input the Google TV Streamer is on (`HDMI_1`).
+- `ps5_input`: the TV input the PS5 is on. Found by itself: the LG names that input after the PS5
+  over HDMI-CEC ("PS5", "PlayStation 5"), and the last one seen is kept here for when the PS5
+  rests and the name goes away. Set it by hand (`HDMI_3`) if the TV never names it.
 
 The display flag and audio profiles match `~/.local/bin/video-toggle-tv` and `audio-toggle-tv`.
 

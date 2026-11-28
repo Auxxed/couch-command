@@ -157,6 +157,7 @@ function inputName(id) {
   if (!state) return id;
   if (id === state.inputs.pc) return "PC";
   if (id === state.inputs.streamer) return "Streamer";
+  if (state.inputs.ps5 && id === state.inputs.ps5) return "PS5";
   const found = (state.tv.inputs || []).find((d) => d.id === id);
   return found ? found.label : id;
 }

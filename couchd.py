@@ -60,8 +60,10 @@ AUDIO = {
     "tv": ("output:hdmi-stereo", "alsa_output.pci-0000_01_00.1.hdmi-stereo"),
     "desk": ("output:hdmi-stereo-extra2", "alsa_output.pci-0000_01_00.1.hdmi-stereo-extra2"),
 }
-DEFAULTS = {"pc_input": "HDMI_2", "streamer_input": "HDMI_1",
+DEFAULTS = {"pc_input": "HDMI_2", "streamer_input": "HDMI_1", "ps5_input": "",
             "roku_host": "10.0.0.108", "bedroom_input": ""}
+# The LG names an HDMI input after the device on it (over HDMI-CEC): "PS5", "PlayStation 5".
+PS5_LABEL = re.compile(r"\bps ?5\b|playstation", re.I)
 KEYS = {"up", "down", "left", "right", "ok", "back", "home", "settings", "playpause", "next", "previous"}
 NOT_GAMES = re.compile(r"^(Proton|Steam Linux Runtime|Steamworks Common|SteamVR)|Redistributable", re.I)
 COOKIE = "cc_token"
@@ -148,6 +150,22 @@ def tv_status():
         return json.loads(tv("status"))
     except (RuntimeError, ValueError):
         return {"online": False, "error": "TV plugin not reachable"}
+
+
+def ps5_input(cfg, status=None):
+    """The TV input the PS5 is on: the one the TV names after it right now, else the last
+    one seen (kept as ps5_input in config.json, which can also be set by hand). "" if neither."""
+    for d in (tv_status() if status is None else status).get("inputs") or []:
+        if isinstance(d, dict) and PS5_LABEL.search(str(d.get("label", ""))) and d.get("id"):
+            found = str(d["id"])
+            if found != cfg.get("ps5_input"):
+                with _cfg_lock:
+                    saved = load_config()
+                    saved["ps5_input"] = found
+                    save_config(saved)
+                cfg["ps5_input"] = found
+            return found
+    return cfg.get("ps5_input", "")
 
 
 def wait_for(check, seconds, step=0.5):
@@ -285,16 +303,21 @@ def watch_input():
         current = status.get("input", "") if status.get("online") else ""
         with _cfg_lock:
             cfg = load_config()
-        if _watch["last"] == cfg["pc_input"] and current == cfg["streamer_input"]:
+        left_for = {cfg["streamer_input"]: "Streamer"}
+        if _watch["last"] == cfg["pc_input"] and current and current != cfg["streamer_input"]:
+            ps5 = ps5_input(cfg, status)
+            if ps5 and ps5 != cfg["pc_input"]:
+                left_for[ps5] = "PS5"
+        if _watch["last"] == cfg["pc_input"] and current in left_for:
             if time.monotonic() - _watch["pc_at"] < CEC_GRACE:
-                print("Streamer grabbed the TV right after we picked the PC: back to the PC", flush=True)
+                print(f"{left_for[current]} grabbed the TV right after we picked the PC: back to the PC", flush=True)
                 _watch["pc_at"] = 0.0  # only once, so a real switch still wins
                 try:
                     switch_input(cfg["pc_input"])
                 except RuntimeError as e:
                     print(f"could not switch back: {e}", flush=True)
                 continue
-            print("TV went back to the Streamer: PC off the TV", flush=True)
+            print(f"TV went to the {left_for[current]}: PC off the TV", flush=True)
             _watch["last"] = ""
             pc_on_tv(False, cfg)
             continue
@@ -1740,8 +1763,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def state(self):
         with _cfg_lock:
             cfg = load_config()
-        return {"ok": True, "tv": tv_status(), "tvDisplay": tv_display_on(), "audio": audio_target(),
-                "inputs": {"pc": cfg["pc_input"], "streamer": cfg["streamer_input"]}, "job": JOB.snapshot()}
+        tv = tv_status()
+        return {"ok": True, "tv": tv, "tvDisplay": tv_display_on(), "audio": audio_target(),
+                "inputs": {"pc": cfg["pc_input"], "streamer": cfg["streamer_input"], "ps5": ps5_input(cfg, tv)},
+                "job": JOB.snapshot()}
 
     def action(self, path, data):
         with _cfg_lock:
@@ -1756,16 +1781,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise ValueError("unknown TV action")
             return {}
         if path == "/api/tv/input":
-            target = {"pc": cfg["pc_input"], "streamer": cfg["streamer_input"]}.get(data.get("id"), data.get("id"))
+            if data.get("id") == "ps5":
+                target = ps5_input(cfg)
+                if not target:
+                    raise ValueError("Can't find the PS5 on the TV's inputs yet. Turn the PS5 on once "
+                                     "so the TV names its input, or set ps5_input in config.json")
+            else:
+                target = {"pc": cfg["pc_input"], "streamer": cfg["streamer_input"]}.get(data.get("id"), data.get("id"))
             if not re.fullmatch(r"[A-Za-z0-9_.\-]{1,64}", str(target or "")):
                 raise ValueError("bad input")
             if target == cfg["pc_input"]:
                 pc_on_tv(True, cfg)  # display + sound, then makes sure the TV shows the PC
                 return {"input": target}
-            if target == cfg["streamer_input"]:
+            leaving_pc = target == cfg["streamer_input"] or data.get("id") == "ps5"
+            if leaving_pc:
                 off_pc()
             switch_input(target)
-            if target == cfg["streamer_input"] and tv_display_on():
+            if leaving_pc and tv_display_on():
                 pc_on_tv(False, cfg)  # right away, not on the watcher's next look
             return {"input": target}
         if path == "/api/tv/key":

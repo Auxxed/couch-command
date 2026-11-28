@@ -46,6 +46,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import couchd  # noqa: E402
 
 
+def set_ps5(value):
+    with couchd._cfg_lock:
+        cfg = couchd.load_config()
+        cfg["ps5_input"] = value
+        couchd.save_config(cfg)
+
+
 def vdf_shortcuts(entries):
     """Build a binary shortcuts.vdf like Steam writes."""
     out = b"\x00shortcuts\x00"
@@ -170,6 +177,14 @@ class Watcher(unittest.TestCase):
         # A missed reading (TV busy) keeps the last known input.
         self.assertEqual(self.run_watcher(["HDMI_2", None, "HDMI_1"]), [False])
 
+    def test_pc_to_ps5_turns_off(self):
+        # Waking the PS5 with its controller moves the TV to it over HDMI-CEC.
+        set_ps5("HDMI_3")
+        try:
+            self.assertEqual(self.run_watcher(["HDMI_2", "HDMI_3"]), [False])
+        finally:
+            set_ps5("")
+
     def test_other_input_does_nothing(self):
         self.assertEqual(self.run_watcher(["HDMI_2", "HDMI_3"]), [])
 
@@ -281,7 +296,7 @@ class Server(WebCase):
         status, state, _ = self.request("GET", "/api/state", cookie=cookie)
         self.assertEqual(status, 200)
         self.assertEqual(state["tv"]["volume"], 12)
-        self.assertEqual(state["inputs"], {"pc": "HDMI_2", "streamer": "HDMI_1"})
+        self.assertEqual(state["inputs"], {"pc": "HDMI_2", "streamer": "HDMI_1", "ps5": ""})
 
         open(LOG, "w").close()
         self.assertEqual(self.request("POST", "/api/tv", {"action": "up"}, cookie)[0], 200)
@@ -312,6 +327,43 @@ class Server(WebCase):
         finally:
             couchd.pc_on_tv, couchd.tv_display_on = saved
         self.assertEqual(calls, [True, False])
+
+    def test_ps5_button(self):
+        # The TV names the PS5's input over HDMI-CEC. The button finds it, remembers it
+        # for when the PS5 rests, and takes the PC off the TV like the Streamer button.
+        cookie = self.login()
+        set_ps5("")
+        named = {"online": True, "power": "Active", "input": "HDMI_1", "inputs": [
+            {"id": "HDMI_1", "label": "Google OTT"}, {"id": "HDMI_3", "label": "PlayStation 5"}]}
+        unnamed = {**named, "inputs": [{"id": "HDMI_1", "label": "Google OTT"}, {"id": "HDMI_3", "label": "HDMI 3"}]}
+        calls = []
+        saved = couchd.tv_status, couchd.pc_on_tv, couchd.tv_display_on
+        couchd.pc_on_tv = lambda on, cfg: calls.append(on)
+        couchd.tv_display_on = lambda: True
+        open(LOG, "w").close()
+        try:
+            couchd.tv_status = lambda: unnamed      # never seen: say so, switch nothing
+            status, body, _ = self.request("POST", "/api/tv/input", {"id": "ps5"}, cookie)
+            self.assertEqual(status, 400)
+            self.assertIn("PS5", json.dumps(body))
+            self.assertEqual(self.request("GET", "/api/state", cookie=cookie)[1]["inputs"]["ps5"], "")
+            couchd.tv_status = lambda: named        # named: found and switched to
+            self.assertEqual(self.request("GET", "/api/state", cookie=cookie)[1]["inputs"]["ps5"], "HDMI_3")
+            self.assertEqual(self.request("POST", "/api/tv/input", {"id": "ps5"}, cookie)[0], 200)
+            couchd.tv_status = lambda: unnamed      # resting PS5, name gone: remembered
+            self.assertEqual(self.request("POST", "/api/tv/input", {"id": "ps5"}, cookie)[0], 200)
+            self.assertEqual(self.request("GET", "/api/state", cookie=cookie)[1]["inputs"]["ps5"], "HDMI_3")
+        finally:
+            couchd.tv_status, couchd.pc_on_tv, couchd.tv_display_on = saved
+            set_ps5("")
+        with open(LOG) as f:
+            self.assertEqual(f.read().split("\n").count("tv input HDMI_3"), 2)
+        self.assertEqual(calls, [False, False])
+
+    def test_ps5_label_variants(self):
+        for label, hit in (("PS5", True), ("PlayStation 5", True), ("ps 5", True),
+                           ("HDMI 3", False), ("PS55 Soundbar", False), ("Google OTT", False)):
+            self.assertEqual(bool(couchd.PS5_LABEL.search(label)), hit, label)
 
     def test_extra_pin_signs_in(self):
         with couchd._cfg_lock:
