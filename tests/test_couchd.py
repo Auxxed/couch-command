@@ -1081,11 +1081,27 @@ echo "$*" >> {self.log!r}
 case "$*" in
   devices) printf 'List of devices attached\\n192.0.2.9:5555\\tdevice\\n' ;;
   *"pm path com.limelight"*) echo package:/data/app/com.limelight/base.apk ;;
+  *topResumedActivity*) printf '  topResumedActivity=ActivityRecord{{6f2f2a0 u0 %s t2016}}\\n' "$(cat {self.log!r}.top)" ;;
 esac
 exit 0
 """)
         os.chmod(self.adb, 0o755)
         open(self.log, "w").close()
+        self.set_top("com.limelight/.Game")
+        # Fake tv.py: records picture modes.
+        self.tvlog = os.path.join(TMP, "stream-tv.log")
+        self.bridge = os.path.join(TMP, "stream-tv.py")
+        with open(self.bridge, "w") as f:
+            f.write(f"""import json, sys
+with open({self.tvlog!r}, "a") as log:
+    log.write(" ".join(sys.argv[1:]) + "\\n")
+print(json.dumps({{"ok": True}}))
+""")
+        open(self.tvlog, "w").close()
+        try:
+            os.remove(couchd.PICTURE_FLAG)
+        except FileNotFoundError:
+            pass
         self.dir = os.path.join(TMP, "stream")
         self.sun, self.assets, self.box = (os.path.join(self.dir, d) for d in ("sunshine", "assets", "streamer"))
         for d in (self.sun, self.assets, self.box):
@@ -1100,7 +1116,10 @@ exit 0
             json.dump({"host": "192.0.2.9"}, f)
         self.screens = []
         self.saved = (couchd.ADB_CANDIDATES, couchd.STREAMER_STATE, couchd.SUNSHINE_DIR, couchd.SUNSHINE_ASSETS,
-                      couchd.streaming, couchd.detach, couchd.sunshine)
+                      couchd.streaming, couchd.detach, couchd.sunshine, couchd.TV_BRIDGE, couchd.watch_picture)
+        couchd.TV_BRIDGE = self.bridge
+        self.watched = []
+        couchd.watch_picture = self.watched.append
         couchd.ADB_CANDIDATES, couchd.STREAMER_STATE = (self.adb,), self.box
         couchd.SUNSHINE_DIR, couchd.SUNSHINE_ASSETS = self.sun, self.assets
         couchd.streaming = lambda: "BEDROOM" in self.screens
@@ -1109,9 +1128,21 @@ exit 0
         couchd.sunshine = lambda path, body=None: self.api.append(path) or {"status": True}
 
     def tearDown(self):
+        try:
+            os.remove(couchd.PICTURE_FLAG)
+        except FileNotFoundError:
+            pass
         (couchd.ADB_CANDIDATES, couchd.STREAMER_STATE, couchd.SUNSHINE_DIR, couchd.SUNSHINE_ASSETS,
-         couchd.streaming, couchd.detach, couchd.sunshine) = self.saved
+         couchd.streaming, couchd.detach, couchd.sunshine, couchd.TV_BRIDGE, couchd.watch_picture) = self.saved
         super().tearDown()
+
+    def set_top(self, activity):
+        with open(self.log + ".top", "w") as f:
+            f.write(activity)
+
+    def pictures(self):
+        with open(self.tvlog) as f:
+            return [line.split()[1] for line in f.read().splitlines() if line.startswith("picturemode")]
 
     def adb_calls(self):
         with open(self.log) as f:
@@ -1156,6 +1187,52 @@ exit 0
         self.assertIn("-s 192.0.2.9:5555 shell am start -n com.limelight/.ShortcutTrampoline", start[0])
         self.assertEqual(self.launched, [])
         self.assertIn("Starting the stream", steps)
+        # Game Optimizer once Moonlight shows the stream; the films picture is owed afterwards.
+        self.assertEqual(self.pictures(), ["game"])
+        self.assertTrue(os.path.exists(couchd.PICTURE_FLAG))
+        self.assertEqual(len(self.watched), 1)
+
+    def test_films_picture_only_comes_back_over_moonlight(self):
+        cfg = {**couchd.DEFAULTS}
+        open(couchd.PICTURE_FLAG, "w").close()
+        self.set_top("com.spocky.projengmenu/.ui.home.MainActivity")   # home screen: maybe HDR
+        self.assertFalse(couchd.restore_picture(cfg))
+        self.assertEqual(self.pictures(), [])
+        self.set_top("com.limelight/.AppView")                         # Moonlight's menu: SDR
+        self.assertTrue(couchd.restore_picture(cfg))
+        self.assertEqual(self.pictures(), ["filmMaker"])
+        self.assertFalse(os.path.exists(couchd.PICTURE_FLAG))
+        self.assertTrue(couchd.restore_picture(cfg))                   # nothing owed: no second write
+        self.assertEqual(self.pictures(), ["filmMaker"])
+
+    def test_watch_puts_the_films_picture_back_when_the_stream_ends(self):
+        cfg = {**couchd.DEFAULTS}
+        open(couchd.PICTURE_FLAG, "w").close()
+        self.set_top("com.limelight/.AppView")
+        saved_sleep = couchd.time.sleep
+        couchd.time.sleep = lambda s: saved_sleep(0.01)
+        try:
+            self.saved[-1](cfg)    # the real watch_picture
+            wait = time.monotonic() + 5
+            while os.path.exists(couchd.PICTURE_FLAG) and time.monotonic() < wait:
+                saved_sleep(0.05)
+        finally:
+            couchd.time.sleep = saved_sleep
+        self.assertFalse(os.path.exists(couchd.PICTURE_FLAG))
+        self.assertEqual(self.pictures(), ["filmMaker"])
+
+    def test_no_game_picture_when_turned_off(self):
+        self.screens.append("BEDROOM")
+        steps = []
+        saved = couchd.switch_input, couchd.tv_status
+        couchd.switch_input = lambda target: None
+        couchd.tv_status = lambda: {"online": True, "power": "Active"}
+        try:
+            couchd.stream_night({**couchd.DEFAULTS, "stream_picture": ""}, None)(steps.append)
+        finally:
+            couchd.switch_input, couchd.tv_status = saved
+        self.assertEqual(self.pictures(), [])
+        self.assertNotIn("Game picture on the TV", steps)
 
     def test_play_a_game_on_the_tv(self):
         self.screens.append("BEDROOM")
@@ -1202,6 +1279,21 @@ exit 0
             couchd.off_pc, couchd.set_audio, couchd.set_tv_display, couchd.close_big_picture, couchd.switch_input = saved
         self.assertEqual(self.api, ["/api/apps/close"])
         self.assertIn("-s 192.0.2.9:5555 shell input keyevent KEYCODE_HOME", self.adb_calls())
+        self.assertEqual(self.pictures(), [])   # no Game picture was set, so none to undo
+
+    def test_back_to_desk_restores_the_films_picture_before_home(self):
+        self.screens.append("BEDROOM")
+        open(couchd.PICTURE_FLAG, "w").close()
+        self.set_top("com.limelight/.AppView")
+        saved = couchd.off_pc, couchd.set_audio, couchd.set_tv_display, couchd.close_big_picture, couchd.switch_input
+        couchd.off_pc = couchd.close_big_picture = lambda: None
+        couchd.set_audio = couchd.set_tv_display = couchd.switch_input = lambda *a: None
+        try:
+            couchd.back_to_desk({**couchd.DEFAULTS}, False)(lambda s: None)
+        finally:
+            couchd.off_pc, couchd.set_audio, couchd.set_tv_display, couchd.close_big_picture, couchd.switch_input = saved
+        self.assertEqual(self.pictures(), ["filmMaker"])
+        self.assertFalse(os.path.exists(couchd.PICTURE_FLAG))
 
     def test_route_picks_streaming_by_default(self):
         cookie = self.login()

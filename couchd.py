@@ -67,7 +67,9 @@ AUDIO = {
 DEFAULTS = {"pc_input": "HDMI_2", "streamer_input": "HDMI_1", "ps5_input": "",
             "roku_host": "10.0.0.108", "bedroom_input": "",
             # Game Night: "stream" (Sunshine -> Moonlight on the Streamer, no cable) or "hdmi".
-            "game_night": "stream", "stream_app": "Steam"}
+            "game_night": "stream", "stream_app": "Steam",
+            # The TV's picture on the Streamer's input during a stream, and the one to put back.
+            "stream_picture": "game", "movie_picture": "filmMaker"}
 # The LG names an HDMI input after the device on it (over HDMI-CEC): "PS5", "PlayStation 5".
 PS5_LABEL = re.compile(r"\bps ?5\b|playstation", re.I)
 KEYS = {"up", "down", "left", "right", "ok", "back", "home", "settings", "playpause", "next", "previous"}
@@ -739,17 +741,103 @@ def start_moonlight(app):
               "--es", "UUID", uuid, "--es", "AppName", "'" + app + "'", "--es", "AppId", app_id)
 
 
-def end_stream():
+def end_stream(cfg):
     """Quit the streamed app in Sunshine: its undo (bedroom-stream stop) closes Big Picture
-    and takes the virtual screen away. Then the Streamer goes back to its home screen."""
+    and takes the virtual screen away. The films picture goes back while Moonlight's menu is
+    still in front, then the Streamer goes back to its home screen."""
     try:
         sunshine("/api/apps/close")
     except RuntimeError:
         pass  # bedroom-stream's watcher still cleans up once the stream is gone a while
+    if os.path.exists(PICTURE_FLAG):
+        wait_for(lambda: restore_picture(cfg), 6, 1)
     try:
         adb_shell(streamer_host(), "Streamer", "input", "keyevent", "KEYCODE_HOME")
     except RuntimeError:
         pass
+
+
+# The TV's picture during a stream. The Streamer's input keeps FILMMAKER MODE for films (set
+# 2026-11-10): warm and dim, and slow to answer a controller. A stream gets Game Optimizer
+# (bright, the TV's low-lag mode) and the films picture comes back after. The TV applies a
+# picture mode to what is showing (this input, SDR or HDR), so the switch back only happens
+# while Moonlight's own screens (SDR, like the stream) are in front, never over the Streamer's
+# home screen (its wallpaper is HDR). A flag file remembers the switch across restarts.
+PICTURE_FLAG = os.path.join(STATE_DIR, "game-picture")
+_picture = {"lock": threading.Lock(), "watching": False}
+
+
+def tv_picture(mode):
+    ok, out = run(["python3", "-I", "-S", TV_BRIDGE, "picturemode", mode], timeout=15)
+    try:
+        return ok and json.loads(out.splitlines()[-1]).get("ok") is True
+    except (ValueError, IndexError, AttributeError):
+        return False
+
+
+def streamer_top():
+    """The Streamer's activity in front, like "com.limelight/.Game"; "" if adb can't tell."""
+    try:
+        out = adb_shell(streamer_host(), "Streamer", "dumpsys", "activity", "activities",
+                        "|", "grep", "topResumedActivity", timeout=8)
+    except RuntimeError:
+        return ""
+    m = re.search(r"topResumedActivity=ActivityRecord\{\S+ u\d+ (\S+)", out)
+    return m.group(1) if m else ""
+
+
+def game_picture(cfg):
+    """Game Optimizer, once Moonlight shows the stream."""
+    if not wait_for(lambda: streamer_top() == f"{MOONLIGHT}/.Game", 10, 1):
+        return
+    if tv_picture(cfg["stream_picture"]):
+        open(PICTURE_FLAG, "w").close()
+        watch_picture(cfg)
+
+
+def restore_picture(cfg, top=None):
+    """The films picture back, if Moonlight's screens are in front. True once nothing is left to do."""
+    with _picture["lock"]:
+        if not os.path.exists(PICTURE_FLAG):
+            return True
+        if not (top or streamer_top()).startswith(MOONLIGHT + "/"):
+            return False
+        if not tv_picture(cfg.get("movie_picture") or "filmMaker"):
+            return False
+        os.remove(PICTURE_FLAG)
+        return True
+
+
+def watch_picture(cfg):
+    """While the TV has the stream's picture: when Moonlight leaves the stream (quit on the TV,
+    dropped, or closed from here), put the films picture back."""
+    with _picture["lock"]:
+        if _picture["watching"]:
+            return
+        _picture["watching"] = True
+
+    def work():
+        try:
+            blind = 0
+            while os.path.exists(PICTURE_FLAG):
+                time.sleep(2)
+                top = streamer_top()
+                blind = 0 if top else blind + 1
+                if blind > 150:
+                    break   # Streamer unreachable ~5 min (asleep): the next stream's end catches up
+                if not top or top == f"{MOONLIGHT}/.Game":
+                    continue
+                if top.startswith(MOONLIGHT + "/"):
+                    restore_picture(cfg, top)
+                    continue
+                # Moonlight was left before its menu was caught. What shows now may be HDR,
+                # so the TV is left alone; the next stream's end puts the films picture back.
+                print("stream picture: Moonlight left too fast to restore the films picture", flush=True)
+                break
+        finally:
+            with _picture["lock"]:
+                _picture["watching"] = False
+    threading.Thread(target=work, daemon=True).start()
 
 
 def stream_night(cfg, game):
@@ -766,6 +854,9 @@ def stream_night(cfg, game):
         start_moonlight(cfg.get("stream_app") or "Steam")
         if not wait_for(streaming, 30, 1):
             raise RuntimeError("the stream didn't start; is Moonlight on the Streamer paired with Sunshine?")
+        if cfg.get("stream_picture") and cfg.get("movie_picture"):
+            step("Game picture on the TV")
+            game_picture(cfg)
         if game:
             step(f"Launching {game['name']}")
             time.sleep(2)   # Big Picture first; bedroom-stream's watcher moves the game onto the stream
@@ -827,7 +918,7 @@ def back_to_desk(cfg, tv_off):
     def scene(step):
         if streaming():
             step("Ending the stream")
-            end_stream()
+            end_stream(cfg)
         off_pc()
         step("Moving sound to the desk")
         set_audio("desk")
@@ -2121,9 +2212,11 @@ def main():
     if "--port" in args:
         port = int(args[args.index("--port") + 1])
     with _cfg_lock:
-        load_config()
+        cfg = load_config()
     httpd = Server(("0.0.0.0", port), Handler)
     threading.Thread(target=watch_input, daemon=True).start()
+    if os.path.exists(PICTURE_FLAG):
+        watch_picture(cfg)   # restarted mid-stream (an update): still owe the TV its films picture
     print(f"Couch Command on http://0.0.0.0:{port}", flush=True)
     try:
         httpd.serve_forever()
