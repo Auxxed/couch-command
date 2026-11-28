@@ -19,6 +19,10 @@
 # lands there (a window opening there, Steam's library coming back after Big Picture),
 # moving the mouse can't bring it back. Sunshine finds it by name (output_name in
 # ~/.config/sunshine/sunshine.conf), so making it just before the stream is fine.
+# The same goes for a stream that is on: Hyprland moves the pointer to whatever gets focus,
+# so focusing Big Picture or a game on BEDROOM would strand the mouse there (and put it in
+# the middle of the picture). While a stream is set up, focus moves without the pointer
+# (cursor:no_warps); the setting from before comes back when it ends.
 # The Steam Controller talks to the PC through its dongle, so in the bedroom the stream is
 # only picture and sound; a phone's controls come through Sunshine's virtual pad.
 
@@ -37,6 +41,22 @@ screen() {
     hyprctl eval "hl.monitor({ output = '$OUT', mode = '1920x1080@60', position = '8000x0', scale = 1 })" >/dev/null
     sleep 1
   fi
+}
+
+# Focus without the pointer while a stream is set up. Re-applied by the watcher, so a
+# Hyprland config reload mid-stream doesn't bring the warps back.
+hold_mouse() {
+  local now
+  [ -f "$STATE/session" ] || return 0
+  now=$(hyprctl getoption cursor:no_warps -j | jq -r '.bool') || return 0
+  [ -f "$STATE/warps" ] || echo "$now" > "$STATE/warps"
+  [ "$now" = true ] || hyprctl eval "hl.config({ cursor = { no_warps = true } })" >/dev/null
+}
+
+release_mouse() {
+  [ -f "$STATE/warps" ] || return 0
+  [ "$(cat "$STATE/warps")" = true ] || hyprctl eval "hl.config({ cursor = { no_warps = false } })" >/dev/null
+  rm -f "$STATE/warps"
 }
 
 desk_monitor() {   # the biggest desk monitor
@@ -65,6 +85,7 @@ unscreen() {
   fi
   hyprctl output remove "$OUT" >/dev/null
   # Focus (and the mouse pointer) back on the biggest desk monitor.
+  release_mouse
   [ -n "$desk" ] && hyprctl dispatch "hl.dsp.focus({ monitor = '$desk' })" >/dev/null
   return 0
 }
@@ -189,6 +210,7 @@ start() {
   screen
   take_idle
   touch "$STATE/session"
+  hold_mouse
   hyprctl clients -j | jq -r '.[].address' > "$STATE/known"
   hyprctl dispatch "hl.dsp.focus({ monitor = '$OUT' })" >/dev/null
   setsid steam steam://open/bigpicture </dev/null >/dev/null 2>&1 &
@@ -216,6 +238,7 @@ stop() {
     setsid steam steam://close/bigpicture </dev/null >/dev/null 2>&1 &
   fi
   give_back_idle
+  release_mouse
   # Focus (and the mouse pointer) back on the biggest desk monitor.
   desk=$(desk_monitor)
   [ -n "$desk" ] && hyprctl dispatch "hl.dsp.focus({ monitor = '$desk' })" >/dev/null
@@ -235,21 +258,25 @@ watch() {
       quiet=0
       gone=0
       take_idle
+      hold_mouse
       move_new_windows
       fill_screen
       follow_steam
     else
       quiet=$((quiet + 2))
-      [ "$quiet" -ge "$IDLE_GIVE_BACK" ] && give_back_idle
+      [ "$quiet" -ge "$IDLE_GIVE_BACK" ] && { give_back_idle; release_mouse; }
       # Sunshine quit (its tray menu) or crashed mid-stream: nobody will run stop.
       if alive; then gone=0; else gone=$((gone + 2)); fi
       if [ "$gone" -ge 30 ]; then
         rm -f "$STATE/session" "$STATE/known"
         give_back_idle
+        release_mouse
         finish
       fi
     fi
   done
+  # stop can run while this loop is mid-pass and hold the mouse again just after it let go.
+  [ -f "$STATE/session" ] || release_mouse
 }
 
 case "${1:-}" in
