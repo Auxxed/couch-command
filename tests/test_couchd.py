@@ -1117,6 +1117,9 @@ print(json.dumps({{"ok": True}}))
         self.screens = []
         self.saved = (couchd.ADB_CANDIDATES, couchd.STREAMER_STATE, couchd.SUNSHINE_DIR, couchd.SUNSHINE_ASSETS,
                       couchd.streaming, couchd.detach, couchd.sunshine, couchd.TV_BRIDGE, couchd.watch_picture)
+        self.saved_status = couchd.tv_status
+        self.set_input("HDMI_1")
+        couchd.tv_status = lambda: {"online": True, "power": "Active", "input": self.input}
         couchd.TV_BRIDGE = self.bridge
         self.watched = []
         couchd.watch_picture = self.watched.append
@@ -1134,7 +1137,11 @@ print(json.dumps({{"ok": True}}))
             pass
         (couchd.ADB_CANDIDATES, couchd.STREAMER_STATE, couchd.SUNSHINE_DIR, couchd.SUNSHINE_ASSETS,
          couchd.streaming, couchd.detach, couchd.sunshine, couchd.TV_BRIDGE, couchd.watch_picture) = self.saved
+        couchd.tv_status = self.saved_status
         super().tearDown()
+
+    def set_input(self, port):
+        self.input = port
 
     def set_top(self, activity):
         with open(self.log + ".top", "w") as f:
@@ -1203,6 +1210,18 @@ print(json.dumps({{"ok": True}}))
         self.assertEqual(self.pictures(), ["filmMaker"])
         self.assertFalse(os.path.exists(couchd.PICTURE_FLAG))
         self.assertTrue(couchd.restore_picture(cfg))                   # nothing owed: no second write
+        self.assertEqual(self.pictures(), ["filmMaker"])
+
+    def test_films_picture_never_lands_on_another_input(self):
+        cfg = {**couchd.DEFAULTS}
+        open(couchd.PICTURE_FLAG, "w").close()
+        self.set_top("com.limelight/.AppView")
+        self.set_input("HDMI_2")                                       # switched to the PS5 mid-stream
+        self.assertFalse(couchd.restore_picture(cfg))
+        self.assertEqual(self.pictures(), [])
+        self.assertTrue(os.path.exists(couchd.PICTURE_FLAG))           # still owed for later
+        self.set_input("HDMI_1")
+        self.assertTrue(couchd.restore_picture(cfg))
         self.assertEqual(self.pictures(), ["filmMaker"])
 
     def test_watch_puts_the_films_picture_back_when_the_stream_ends(self):

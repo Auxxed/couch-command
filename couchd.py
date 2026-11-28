@@ -796,11 +796,15 @@ def game_picture(cfg):
 
 
 def restore_picture(cfg, top=None):
-    """The films picture back, if Moonlight's screens are in front. True once nothing is left to do."""
+    """The films picture back, if Moonlight's screens are in front and the TV shows the
+    Streamer: the TV sets the picture of whatever input is on, and switching to the PS5
+    mid-stream must not give the PS5 the films picture. True once nothing is left to do."""
     with _picture["lock"]:
         if not os.path.exists(PICTURE_FLAG):
             return True
         if not (top or streamer_top()).startswith(MOONLIGHT + "/"):
+            return False
+        if tv_status().get("input") != cfg.get("streamer_input"):
             return False
         if not tv_picture(cfg.get("movie_picture") or "filmMaker"):
             return False
@@ -822,6 +826,8 @@ def watch_picture(cfg):
             while os.path.exists(PICTURE_FLAG):
                 time.sleep(2)
                 top = streamer_top()
+                if not os.path.exists(PICTURE_FLAG):
+                    break   # put back meanwhile (end_stream)
                 blind = 0 if top else blind + 1
                 if blind > 150:
                     break   # Streamer unreachable ~5 min (asleep): the next stream's end catches up
