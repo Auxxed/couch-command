@@ -7,6 +7,7 @@ audio or Peak.
 """
 
 import glob
+import hashlib
 import http.client
 import http.server
 import json
@@ -18,6 +19,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zlib
 
 TMP = tempfile.mkdtemp(prefix="couch-test-")
 os.environ["XDG_STATE_HOME"] = os.path.join(TMP, "state")
@@ -327,6 +329,28 @@ class Server(WebCase):
         finally:
             couchd.pc_on_tv, couchd.tv_display_on = saved
         self.assertEqual(calls, [True, False])
+
+    def test_manual_input(self):
+        # The Input sheet switches the TV to exactly what was tapped, even the PC's input,
+        # without the PC button's display and sound steps.
+        cookie = self.login()
+        calls = []
+        saved = couchd.pc_on_tv, couchd.off_pc
+        couchd.pc_on_tv = lambda on, cfg: calls.append(("pc_on_tv", on))
+        couchd.off_pc = lambda: calls.append("off_pc")
+        open(LOG, "w").close()
+        try:
+            for port in ("HDMI_3", "HDMI_2", "HDMI_1"):
+                status, body, _ = self.request("POST", "/api/tv/input", {"id": port, "manual": True}, cookie)
+                self.assertEqual((status, body.get("input")), (200, port))
+            for bad in ("x; reboot", "", None, "pc " * 30):
+                self.assertEqual(self.request("POST", "/api/tv/input", {"id": bad, "manual": True}, cookie)[0], 400)
+        finally:
+            couchd.pc_on_tv, couchd.off_pc = saved
+        self.assertEqual(calls, [])
+        with open(LOG) as f:
+            self.assertEqual([c for c in f.read().split("\n") if c.startswith("tv input")],
+                             ["tv input HDMI_3", "tv input HDMI_2", "tv input HDMI_1"])
 
     def test_ps5_button(self):
         # The TV names the PS5's input over HDMI-CEC. The button finds it, remembers it
@@ -990,6 +1014,211 @@ class FakeRoku:
 
     def close(self):
         self.httpd.shutdown()
+
+
+class FindRemote(WebCase):
+    """Find my remote: one quick KEYCODE_PAIRING on the living-room Streamer over adb."""
+
+    def setUp(self):
+        super().setUp()
+        self.log = os.path.join(TMP, "findremote-adb.log")
+        self.adb = os.path.join(TMP, "findremote-adb")
+        with open(self.adb, "w") as f:
+            f.write(f"""#!/bin/sh
+echo "$*" >> {self.log!r}
+[ "$1" = devices ] && printf 'List of devices attached\\n192.0.2.9:5555\\tdevice\\n'
+exit 0
+""")
+        os.chmod(self.adb, 0o755)
+        open(self.log, "w").close()
+        self.state = os.path.join(TMP, "streamer-state")
+        os.makedirs(self.state, exist_ok=True)
+        self.saved = couchd.ADB_CANDIDATES, couchd.STREAMER_STATE
+        couchd.ADB_CANDIDATES, couchd.STREAMER_STATE = (self.adb,), self.state
+
+    def tearDown(self):
+        couchd.ADB_CANDIDATES, couchd.STREAMER_STATE = self.saved
+        super().tearDown()
+
+    def test_rings_the_streamer_remote(self):
+        with open(os.path.join(self.state, "atv.json"), "w") as f:
+            json.dump({"host": "192.0.2.9"}, f)
+        cookie = self.login()
+        self.assertEqual(self.request("POST", "/api/tv/findremote", {}, cookie)[0], 200)
+        with open(self.log) as f:
+            calls = f.read().splitlines()
+        self.assertIn("-s 192.0.2.9:5555 shell input keyevent KEYCODE_PAIRING", calls)
+        self.assertNotIn("connect 192.0.2.9:5555", calls)  # already connected: no reconnect
+
+    def test_not_paired_says_so(self):
+        try:
+            os.remove(os.path.join(self.state, "atv.json"))
+        except FileNotFoundError:
+            pass
+        cookie = self.login()
+        status, body, _ = self.request("POST", "/api/tv/findremote", {}, cookie)
+        self.assertEqual(status, 400)
+        self.assertIn("Streamer", json.dumps(body))
+        with open(self.log) as f:
+            self.assertEqual(f.read(), "")
+
+    def test_needs_sign_in(self):
+        self.assertEqual(self.request("POST", "/api/tv/findremote", {})[0], 401)
+
+
+class StreamNight(WebCase):
+    """Game Night over the network: Moonlight on the Streamer starts Sunshine's Steam app."""
+
+    UUID = "CED7E91B-0F0F-0625-D717-1DA22AEA2887"
+
+    def setUp(self):
+        super().setUp()
+        self.log = os.path.join(TMP, "stream-adb.log")
+        self.adb = os.path.join(TMP, "stream-adb")
+        with open(self.adb, "w") as f:
+            f.write(f"""#!/bin/sh
+echo "$*" >> {self.log!r}
+case "$*" in
+  devices) printf 'List of devices attached\\n192.0.2.9:5555\\tdevice\\n' ;;
+  *"pm path com.limelight"*) echo package:/data/app/com.limelight/base.apk ;;
+esac
+exit 0
+""")
+        os.chmod(self.adb, 0o755)
+        open(self.log, "w").close()
+        self.dir = os.path.join(TMP, "stream")
+        self.sun, self.assets, self.box = (os.path.join(self.dir, d) for d in ("sunshine", "assets", "streamer"))
+        for d in (self.sun, self.assets, self.box):
+            os.makedirs(d, exist_ok=True)
+        with open(os.path.join(self.assets, "steam.png"), "wb") as f:
+            f.write(b"steam picture")
+        with open(os.path.join(self.sun, "apps.json"), "w") as f:
+            json.dump({"apps": [{"name": "Steam", "image-path": "steam.png"}, {"name": "Desktop"}]}, f)
+        with open(os.path.join(self.sun, "sunshine_state.json"), "w") as f:
+            json.dump({"root": {"uniqueid": self.UUID}}, f)
+        with open(os.path.join(self.box, "atv.json"), "w") as f:
+            json.dump({"host": "192.0.2.9"}, f)
+        self.screens = []
+        self.saved = (couchd.ADB_CANDIDATES, couchd.STREAMER_STATE, couchd.SUNSHINE_DIR, couchd.SUNSHINE_ASSETS,
+                      couchd.streaming, couchd.detach, couchd.sunshine)
+        couchd.ADB_CANDIDATES, couchd.STREAMER_STATE = (self.adb,), self.box
+        couchd.SUNSHINE_DIR, couchd.SUNSHINE_ASSETS = self.sun, self.assets
+        couchd.streaming = lambda: "BEDROOM" in self.screens
+        self.launched, self.api = [], []
+        couchd.detach = self.launched.append
+        couchd.sunshine = lambda path, body=None: self.api.append(path) or {"status": True}
+
+    def tearDown(self):
+        (couchd.ADB_CANDIDATES, couchd.STREAMER_STATE, couchd.SUNSHINE_DIR, couchd.SUNSHINE_ASSETS,
+         couchd.streaming, couchd.detach, couchd.sunshine) = self.saved
+        super().tearDown()
+
+    def adb_calls(self):
+        with open(self.log) as f:
+            return f.read().splitlines()
+
+    def test_app_ids_follow_sunshine(self):
+        # Name + SHA-256 of the picture; no picture of its own = the name alone.
+        steam = zlib.crc32(("Steam" + hashlib.sha256(b"steam picture").hexdigest()).encode())
+        steam = abs(steam - (1 << 32) if steam >= 1 << 31 else steam)
+        self.assertEqual(couchd.sunshine_app_id("Steam"), str(steam))
+        desk = zlib.crc32(b"Desktop")
+        self.assertEqual(couchd.sunshine_app_id("Desktop"), str(abs(desk - (1 << 32) if desk >= 1 << 31 else desk)))
+        self.assertEqual(couchd.sunshine_app_id("Nope"), "")
+        # Two apps that hash the same: the second adds its place in the list.
+        with open(os.path.join(self.sun, "apps.json"), "w") as f:
+            json.dump({"apps": [{"name": "Twin"}, {"name": "Twin"}]}, f)
+        self.assertEqual(couchd.sunshine_app_id("Twin"), couchd._crc_id("Twin"))
+        self.assertEqual(couchd.sunshine_uuid(), self.UUID)
+
+    def run_scene(self, game=None):
+        steps = []
+        cfg = {**couchd.DEFAULTS}
+        saved = couchd.switch_input, couchd.tv_status
+        inputs = []
+        couchd.switch_input = inputs.append
+        couchd.tv_status = lambda: {"online": True, "power": "Active", "inputs": [{"id": "HDMI_1"}]}
+        try:
+            couchd.stream_night(cfg, game)(steps.append)
+        finally:
+            couchd.switch_input, couchd.tv_status = saved
+        return steps, inputs
+
+    def test_game_night_streams_big_picture(self):
+        # Sunshine's prep makes the screen once Moonlight asks for the app.
+        self.screens.append("BEDROOM")
+        steps, inputs = self.run_scene()
+        self.assertEqual(inputs, ["HDMI_1"])           # the TV goes to the Streamer, not the PC
+        start = [c for c in self.adb_calls() if "ShortcutTrampoline" in c]
+        self.assertEqual(len(start), 1)
+        self.assertIn(f"--es UUID {self.UUID}", start[0])
+        self.assertIn(f"--es AppId {couchd.sunshine_app_id('Steam')}", start[0])
+        self.assertIn("-s 192.0.2.9:5555 shell am start -n com.limelight/.ShortcutTrampoline", start[0])
+        self.assertEqual(self.launched, [])
+        self.assertIn("Starting the stream", steps)
+
+    def test_play_a_game_on_the_tv(self):
+        self.screens.append("BEDROOM")
+        game = {"name": "Vampire Survivors", "launch": ["steam", "steam://rungameid/1794680"]}
+        saved = couchd.time.sleep
+        couchd.time.sleep = lambda s: None
+        try:
+            steps, _ = self.run_scene(game)
+        finally:
+            couchd.time.sleep = saved
+        self.assertEqual(self.launched, [game["launch"]])
+        self.assertIn("Launching Vampire Survivors", steps)
+
+    def test_stream_that_never_comes_says_so(self):
+        saved = couchd.wait_for
+        couchd.wait_for = lambda check, seconds, step=0.5: check()
+        try:
+            with self.assertRaises(RuntimeError) as e:
+                self.run_scene()
+        finally:
+            couchd.wait_for = saved
+        self.assertIn("paired", str(e.exception))
+
+    def test_no_moonlight_on_the_streamer(self):
+        with open(self.adb, "w") as f:
+            f.write(f"""#!/bin/sh
+echo "$*" >> {self.log!r}
+[ "$1" = devices ] && printf 'List of devices attached\\n192.0.2.9:5555\\tdevice\\n'
+exit 0
+""")
+        with self.assertRaises(RuntimeError) as e:
+            self.run_scene()
+        self.assertIn("Moonlight", str(e.exception))
+        self.assertFalse([c for c in self.adb_calls() if "ShortcutTrampoline" in c])
+
+    def test_back_to_desk_ends_the_stream(self):
+        self.screens.append("BEDROOM")
+        saved = couchd.off_pc, couchd.set_audio, couchd.set_tv_display, couchd.close_big_picture, couchd.switch_input
+        couchd.off_pc = couchd.close_big_picture = lambda: None
+        couchd.set_audio = couchd.set_tv_display = couchd.switch_input = lambda *a: None
+        try:
+            couchd.back_to_desk({**couchd.DEFAULTS}, False)(lambda s: None)
+        finally:
+            couchd.off_pc, couchd.set_audio, couchd.set_tv_display, couchd.close_big_picture, couchd.switch_input = saved
+        self.assertEqual(self.api, ["/api/apps/close"])
+        self.assertIn("-s 192.0.2.9:5555 shell input keyevent KEYCODE_HOME", self.adb_calls())
+
+    def test_route_picks_streaming_by_default(self):
+        cookie = self.login()
+        picked = []
+        saved = couchd.stream_night, couchd.game_night
+        couchd.stream_night = lambda cfg, game: (picked.append("stream"), lambda step: None)[1]
+        couchd.game_night = lambda cfg, game: (picked.append("hdmi"), lambda step: None)[1]
+        try:
+            self.assertEqual(self.request("POST", "/api/gamenight", {}, cookie)[0], 200)
+            wait = time.monotonic() + 3
+            while couchd.JOB.snapshot()["running"] and time.monotonic() < wait:
+                time.sleep(0.05)
+        finally:
+            couchd.stream_night, couchd.game_night = saved
+        self.assertEqual(picked, ["stream"])
+        state = self.request("GET", "/api/state", cookie=cookie)[1]
+        self.assertEqual((state["gameNight"], state["stream"]), ("stream", False))
 
 
 class Bedroom(WebCase):

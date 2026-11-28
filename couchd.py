@@ -16,6 +16,7 @@ pick a profile or stop a heat cycle, nothing else: the phone never heats it.
 State lives in $XDG_STATE_HOME/couch-command/config.json.
 """
 
+import base64
 import hashlib
 import hmac
 import http.client
@@ -30,6 +31,7 @@ import secrets
 import shutil
 import socket
 import socketserver
+import ssl
 import sqlite3
 import struct
 import subprocess
@@ -37,6 +39,8 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(HERE, "web")
@@ -61,7 +65,9 @@ AUDIO = {
     "desk": ("output:hdmi-stereo-extra2", "alsa_output.pci-0000_01_00.1.hdmi-stereo-extra2"),
 }
 DEFAULTS = {"pc_input": "HDMI_2", "streamer_input": "HDMI_1", "ps5_input": "",
-            "roku_host": "10.0.0.108", "bedroom_input": ""}
+            "roku_host": "10.0.0.108", "bedroom_input": "",
+            # Game Night: "stream" (Sunshine -> Moonlight on the Streamer, no cable) or "hdmi".
+            "game_night": "stream", "stream_app": "Steam"}
 # The LG names an HDMI input after the device on it (over HDMI-CEC): "PS5", "PlayStation 5".
 PS5_LABEL = re.compile(r"\bps ?5\b|playstation", re.I)
 KEYS = {"up", "down", "left", "right", "ok", "back", "home", "settings", "playpause", "next", "previous"}
@@ -613,6 +619,161 @@ def game_night(cfg, game):
     return scene
 
 
+# --- Game Night over the network: Sunshine on the PC, Moonlight on the Streamer -------------
+# No cable: Moonlight on the living-room Streamer (installed and paired 2026-11-28) streams
+# Sunshine's "Steam" app. That app's prep command (bedroom-stream start, shared with the
+# bedroom) makes the BEDROOM virtual screen, opens Big Picture on it and moves new game
+# windows there; the sound goes with the stream. Moonlight is told which PC and app over adb,
+# through ShortcutTrampoline (the activity its own home-screen shortcuts open), so nobody
+# picks them on the TV. Only one stream runs at a time, living room or bedroom.
+SUNSHINE_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "sunshine")
+SUNSHINE_ASSETS = "/usr/share/sunshine"
+SUNSHINE_API = "https://localhost:47990"
+SUNSHINE_LOGIN = os.path.join(STATE_DIR, "sunshine.json")   # the web UI login, {"user", "password"}
+STREAM_SCREEN = "BEDROOM"   # bedroom-stream's virtual screen: exists only while a stream is set up
+MOONLIGHT = "com.limelight"
+
+
+def sunshine_uuid():
+    """The PC's id as Moonlight pairs with it (Sunshine's uniqueid)."""
+    try:
+        with open(os.path.join(SUNSHINE_DIR, "sunshine_state.json")) as f:
+            state = json.load(f)
+        uid = (state.get("root") or {}).get("uniqueid") or state.get("uniqueid") or ""
+    except (OSError, ValueError, AttributeError):
+        return ""
+    return uid if isinstance(uid, str) and re.fullmatch(r"[0-9A-Fa-f-]{8,64}", uid) else ""
+
+
+def _sunshine_image(path):
+    """The picture Sunshine hashes into an app's id (its validate_app_image_path)."""
+    default = os.path.join(SUNSHINE_ASSETS, "box.png")
+    if not path or os.path.splitext(path)[1].lower() != ".png":
+        return default
+    if os.path.exists(os.path.join(SUNSHINE_ASSETS, path)):
+        return os.path.join(SUNSHINE_ASSETS, path)
+    if path == "./assets/steam.png":
+        return os.path.join(SUNSHINE_ASSETS, "steam.png")
+    return path if os.path.exists(path) else default
+
+
+def _crc_id(text):
+    value = zlib.crc32(text.encode()) & 0xFFFFFFFF
+    return str(abs(value - (1 << 32) if value >= 1 << 31 else value))
+
+
+def sunshine_app_id(name):
+    """The id Moonlight starts a Sunshine app by. Sunshine keeps it nowhere: at startup it is
+    the CRC32 of the app's name plus its picture's SHA-256, with the app's place in the list
+    added if two collide (calculate_app_id in Sunshine's process.cpp). "" if there's no such
+    app. Checked against a real launch 2026-11-28 (Steam = 1033022821)."""
+    try:
+        with open(os.path.join(SUNSHINE_DIR, "apps.json")) as f:
+            apps = json.load(f).get("apps") or []
+    except (OSError, ValueError, AttributeError):
+        return ""
+    seen = set()
+    for index, app in enumerate(apps):
+        if not isinstance(app, dict):
+            continue
+        parts = [str(app.get("name", ""))]
+        image = _sunshine_image(str(app.get("image-path") or ""))
+        if image != os.path.join(SUNSHINE_ASSETS, "box.png"):
+            try:
+                with open(image, "rb") as f:
+                    parts.append(hashlib.sha256(f.read()).hexdigest())
+            except OSError:
+                parts.append(image)
+        app_id = _crc_id("".join(parts))
+        if app_id in seen:
+            app_id = _crc_id("".join(parts) + str(index))
+        seen.add(app_id)
+        if app.get("name") == name:
+            return app_id
+    return ""
+
+
+def sunshine(path, body=None):
+    """POST to Sunshine's web API on this PC with the login saved for Couch Command."""
+    try:
+        with open(SUNSHINE_LOGIN) as f:
+            login = json.load(f)
+        auth = base64.b64encode(f"{login['user']}:{login['password']}".encode()).decode()
+    except (OSError, ValueError, KeyError, TypeError):
+        raise RuntimeError("no Sunshine login saved for Couch Command")
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE   # Sunshine's own self-signed certificate, on localhost
+    req = urllib.request.Request(SUNSHINE_API + path, method="POST", data=json.dumps(body or {}).encode(),
+                                 headers={"Authorization": "Basic " + auth, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, context=ctx, timeout=8) as r:
+            return json.loads(r.read() or b"{}")
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"Sunshine didn't answer ({e})")
+
+
+def streaming():
+    """A stream is set up (the virtual screen it plays on exists)."""
+    ok, out = run(["hyprctl", "monitors", "-j"])
+    try:
+        return ok and any(m.get("name") == STREAM_SCREEN for m in json.loads(out))
+    except (ValueError, AttributeError):
+        return False
+
+
+def start_moonlight(app):
+    """Moonlight on the Streamer, straight into `app` on this PC (resumes it if it runs)."""
+    if not re.fullmatch(r"[\w .\-]{1,40}", app):
+        raise ValueError("bad Sunshine app name")
+    uuid, app_id = sunshine_uuid(), sunshine_app_id(app)
+    if not uuid:
+        raise RuntimeError("Sunshine hasn't run on this PC yet")
+    if not app_id:
+        raise RuntimeError(f"Sunshine has no app called {app}")
+    host = streamer_host()
+    if "package:" not in adb_shell(host, "Streamer", "pm", "path", MOONLIGHT):
+        raise RuntimeError("Moonlight isn't installed on the Streamer")
+    adb_shell(host, "Streamer", "input", "keyevent", "KEYCODE_WAKEUP")
+    adb_shell(host, "Streamer", "am", "start", "-n", f"{MOONLIGHT}/.ShortcutTrampoline",
+              "--es", "UUID", uuid, "--es", "AppName", "'" + app + "'", "--es", "AppId", app_id)
+
+
+def end_stream():
+    """Quit the streamed app in Sunshine: its undo (bedroom-stream stop) closes Big Picture
+    and takes the virtual screen away. Then the Streamer goes back to its home screen."""
+    try:
+        sunshine("/api/apps/close")
+    except RuntimeError:
+        pass  # bedroom-stream's watcher still cleans up once the stream is gone a while
+    try:
+        adb_shell(streamer_host(), "Streamer", "input", "keyevent", "KEYCODE_HOME")
+    except RuntimeError:
+        pass
+
+
+def stream_night(cfg, game):
+    def scene(step):
+        step("Waking the TV")
+        status = tv_status()
+        if not status.get("online") or status.get("power") != "Active":
+            tv("on")
+            if not wait_for(lambda: tv_status().get("online"), 25, 1):
+                raise RuntimeError("the TV did not wake up")
+        step("Switching the TV to the Streamer")
+        switch_input(cfg["streamer_input"])
+        step("Starting the stream")
+        start_moonlight(cfg.get("stream_app") or "Steam")
+        if not wait_for(streaming, 30, 1):
+            raise RuntimeError("the stream didn't start; is Moonlight on the Streamer paired with Sunshine?")
+        if game:
+            step(f"Launching {game['name']}")
+            time.sleep(2)   # Big Picture first; bedroom-stream's watcher moves the game onto the stream
+            detach(game["launch"])
+        time.sleep(1)
+    return scene
+
+
 # --- Party Night: Last Call (~/Work/Ai Games/last-call) ------------------------------------------
 PARTY_URL = "http://localhost:8790/tv?autostart=1"
 PARTY_PROFILE = os.path.expanduser("~/.cache/last-call-tv")  # own browser profile, so its flags apply
@@ -664,6 +825,9 @@ def party_night(cfg):
 
 def back_to_desk(cfg, tv_off):
     def scene(step):
+        if streaming():
+            step("Ending the stream")
+            end_stream()
         off_pc()
         step("Moving sound to the desk")
         set_audio("desk")
@@ -1080,6 +1244,9 @@ BRIDGE = os.path.join(HOME, ".config/omarchy/plugins/auxxed.tvremote/bridge")
 BEDROOM_HOME = os.path.join(STATE_DIR, "bedroom")         # the bridge's XDG_STATE_HOME
 BEDROOM_STATE = os.path.join(BEDROOM_HOME, "auxxed.tvremote")
 BEDROOM_IDLE = 600
+# The living-room Streamer's pairing, as the bar plugin keeps it (only its address is read).
+STREAMER_STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"),
+                              "auxxed.tvremote")
 ADB_CANDIDATES = ("/usr/bin/adb", os.path.join(HOME, ".local/share/android/platform-tools/adb"))
 ONN_KEYS = {
     "up": "DPAD_UP", "down": "DPAD_DOWN", "left": "DPAD_LEFT", "right": "DPAD_RIGHT",
@@ -1132,13 +1299,22 @@ def bridge_env():
     return {**os.environ, "XDG_STATE_HOME": BEDROOM_HOME}
 
 
-def onn_host():
+def saved_host(state_dir):
+    """A Google TV box's address from a TV Remote plugin state folder, "" if not paired."""
     try:
-        with open(os.path.join(BEDROOM_STATE, "atv.json")) as f:
+        with open(os.path.join(state_dir, "atv.json")) as f:
             host = json.load(f).get("host", "")
     except (OSError, ValueError, AttributeError):
         return ""
     return host if isinstance(host, str) and re.fullmatch(r"[0-9.]{7,15}", host) else ""
+
+
+def onn_host():
+    return saved_host(BEDROOM_STATE)
+
+
+def streamer_host():
+    return saved_host(STREAMER_STATE)
 
 
 def onn_paired():
@@ -1275,20 +1451,31 @@ def run_env(cmd, env, timeout=10):
     return res.returncode == 0, res.stdout.strip()
 
 
-def onn_shell(*args, timeout=10):
-    """A fixed adb shell command on the onn (no phone text goes in here)."""
+def adb_shell(host, name, *args, timeout=10):
+    """A fixed adb shell command on a Google TV box (no phone text goes in here)."""
     adb = next((p for p in ADB_CANDIDATES if os.access(p, os.X_OK)), "")
-    host = onn_host()
     if not adb or not host:
-        raise RuntimeError("the bedroom onn isn't set up for adb")
+        raise RuntimeError(f"the {name} isn't set up for adb")
     target = f"{host}:5555"
     ok, out = run([adb, "devices"])
     if not re.search(rf"^{re.escape(target)}\s+device$", out, re.M):
         run([adb, "connect", target], timeout=6)
     ok, out = run([adb, "-s", target, "shell", *args], timeout)
     if not ok:
-        raise RuntimeError("the bedroom onn didn't answer over adb")
+        raise RuntimeError(f"the {name} didn't answer over adb")
     return out
+
+
+def onn_shell(*args, timeout=10):
+    return adb_shell(onn_host(), "bedroom onn", *args, timeout=timeout)
+
+
+def find_remote():
+    """Ring the Streamer's remote, like a short press of the button on the Streamer's back.
+    That button is KEYCODE_PAIRING, which Google TV hands to its cast service: released
+    quickly it starts Find my remote (the remote chimes over Bluetooth); held, it would pair
+    a new remote instead. An injected key is always a quick press. Verified 2026-11-28."""
+    adb_shell(streamer_host(), "Streamer", "input", "keyevent", "KEYCODE_PAIRING")
 
 
 _onn_apps = {"at": 0.0, "apps": []}
@@ -1765,6 +1952,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             cfg = load_config()
         tv = tv_status()
         return {"ok": True, "tv": tv, "tvDisplay": tv_display_on(), "audio": audio_target(),
+                "stream": streaming(), "gameNight": cfg.get("game_night", "stream"),
                 "inputs": {"pc": cfg["pc_input"], "streamer": cfg["streamer_input"], "ps5": ps5_input(cfg, tv)},
                 "job": JOB.snapshot()}
 
@@ -1781,6 +1969,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise ValueError("unknown TV action")
             return {}
         if path == "/api/tv/input":
+            if data.get("manual"):
+                # The Input sheet: just switch the TV, like the input button on its own
+                # remote. No PC display or sound steps (the watcher still tidies up if the
+                # PC's input is left while the PC is on the TV).
+                target = str(data.get("id") or "")
+                if not re.fullmatch(r"[A-Za-z0-9_.\-]{1,64}", target):
+                    raise ValueError("bad input")
+                switch_input(target)
+                return {"input": target}
             if data.get("id") == "ps5":
                 target = ps5_input(cfg)
                 if not target:
@@ -1800,6 +1997,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if leaving_pc and tv_display_on():
                 pc_on_tv(False, cfg)  # right away, not on the watcher's next look
             return {"input": target}
+        if path == "/api/tv/findremote":
+            find_remote()
+            return {}
         if path == "/api/tv/key":
             if data.get("key") not in KEYS:
                 raise ValueError("unknown key")
@@ -1839,7 +2039,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 game = find_game(str(data["id"]))
                 if not game:
                     raise ValueError("no such game")
-            if not JOB.start("Game Night", game_night(cfg, game)):
+            night = stream_night if cfg.get("game_night", "stream") == "stream" else game_night
+            if not JOB.start("Game Night", night(cfg, game)):
                 raise RuntimeError("already busy with " + JOB.snapshot()["name"])
             return {}
         if path == "/api/party":

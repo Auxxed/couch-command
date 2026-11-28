@@ -58,7 +58,6 @@
           <div class="segmented" id="inputs">
             <button data-input="streamer">Streamer</button>
             <button data-input="pc">PC</button>
-            <button data-input="ps5">PS5</button>
           </div>
           <div class="segmented" id="bed-inputs" hidden>
             <button data-bed-input="onn">onn</button>
@@ -85,6 +84,7 @@
           <button data-key="playpause" aria-label="Play or pause"><svg viewBox="0 0 24 24"><path d="M6 5v14l8-7zM16 5v14M20 5v14"/></svg></button>
           <button id="btn-type" aria-label="Type on the TV" aria-expanded="false"><svg viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg></button>
           <button data-key="settings" aria-label="Settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/></svg></button>
+          <button id="btn-input" aria-label="TV input" aria-haspopup="dialog"><svg viewBox="0 0 24 24"><path d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4M3 12h11M10 8l4 4-4 4"/></svg></button>
         </div>
 
         <form class="type" id="type-form" autocomplete="off" hidden>
@@ -92,7 +92,11 @@
           <button type="submit">Send</button>
         </form>
 
-        <h3 id="apps-title">Streamer apps</h3>
+        <div class="apps-head">
+          <h3 id="apps-title">Streamer apps</h3>
+          <!-- Rings the Streamer's remote, like the button on the back of the Streamer -->
+          <button class="chip" id="btn-findremote"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9M10.3 21a1.9 1.9 0 0 0 3.4 0"/></svg>Find remote</button>
+        </div>
         <div class="apps" id="apps"></div>
 
         <!-- Puffco Peak through QuickPuff: shows only while QuickPuff runs. No heat button, by design. -->
@@ -210,17 +214,26 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 8h10a5 5 0 0 1 4.8 6.4l-.6 2A3 3 0 0 1 16 17l-2-2h-4l-2 2a3 3 0 0 1-5.2-.6l-.6-2A5 5 0 0 1 7 8z"/><path d="M8 11v3M6.5 12.5h3M15.5 11.5h.01M17.5 13.5h.01"/></svg>
         <div>
           <h2 id="scene-title">Game Night</h2>
-          <p class="muted" id="scene-sub">Wakes the TV, puts the PC and sound on it, opens Big Picture.</p>
+          <p class="muted" id="scene-sub">Wakes the TV and streams Big Picture from the PC to the Streamer.</p>
         </div>
       </div>
       <div class="progress" id="progress" hidden><span></span></div>
       <button class="primary" id="btn-night">Start Game Night</button>
       <button class="ghost" id="btn-party">Party Night · Last Call<small class="muted"> phones join at :8790</small></button>
       <button class="toggle" id="tg-couch" aria-pressed="false">
-        <span><b>PC on TV</b><small>Display + sound only · Ctrl+Super+Alt+T</small></span><i></i>
+        <span><b>PC on TV</b><small>Over the HDMI cable · Ctrl+Super+Alt+T</small></span><i></i>
       </button>
       <button class="ghost" id="btn-desk" hidden>Back to desk</button>
       <button class="link" id="gn-close">Close</button>
+    </div>
+  </div>
+
+  <!-- Input sheet: every input the TV lists; a tap just switches to it -->
+  <div class="sheet-backdrop" id="input-sheet" hidden>
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="input-title">
+      <h2 id="input-title">TV input</h2>
+      <div class="input-list" id="input-list"></div>
+      <button class="link" id="input-close">Close</button>
     </div>
   </div>
 

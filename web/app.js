@@ -180,12 +180,16 @@ function render() {
   $$("#inputs button").forEach((b) => {
     b.classList.toggle("active", on && state.inputs[b.dataset.input] === tv.input);
   });
+  if (!$("#input-sheet").hidden) renderInputList();
 
   // The switch follows the TV display, which the desk keybind also flips.
   const job = state.job || {};
   const running = !!job.running;
-  const couch = !!state.tvDisplay;
-  if (!toggleBusy) $("#tg-couch").setAttribute("aria-pressed", String(couch));
+  // "PC on TV" is the HDMI cable; Game Night counts as on with the cable or a stream.
+  const cable = !!state.tvDisplay;
+  const streamed = state.gameNight === "stream";
+  const couch = cable || !!state.stream;
+  if (!toggleBusy) $("#tg-couch").setAttribute("aria-pressed", String(cable));
   $("#tg-couch").disabled = running;
 
   // Game Night button in the top bar: glows while the PC is on the TV.
@@ -206,8 +210,10 @@ function render() {
   } else {
     $("#scene-title").textContent = couch ? "Game Night is on" : "Game Night";
     $("#scene-sub").textContent = couch
-      ? "The PC is on the TV. Pick a game in Games, or open Big Picture."
-      : "Wakes the TV, puts the PC and sound on it, opens Big Picture.";
+      ? (state.stream ? "Streaming the PC to the TV. Pick a game in Games." : "The PC is on the TV. Pick a game in Games, or open Big Picture.")
+      : streamed
+        ? "Wakes the TV and streams Big Picture from the PC to the Streamer. No cable."
+        : "Wakes the TV, puts the PC and sound on it, opens Big Picture.";
     $("#btn-night").textContent = couch ? "Open Big Picture" : "Start Game Night";
     if (job.at && job.at !== lastJobAt) {
       if (lastJobAt) toast(job.error ? `${job.name} failed: ${job.error}` : `${job.name}: done`, !!job.error);
@@ -230,6 +236,9 @@ function showRoom() {
   $("#bed-inputs").hidden = !bedOn || !(bed && bed.tv && bed.tv.keys);
   if (!bedOn) $(".controls").classList.remove("solo");
   $("#gn-pill").hidden = bedOn;
+  $("#btn-input").hidden = bedOn;
+  $("#btn-findremote").hidden = bedOn;
+  if (bedOn) closeInputs();
   $("#apps-title").textContent = bedOn ? "Bedroom onn apps" : "Streamer apps";
   $("#type-text").placeholder = bedOn ? "Type on the bedroom TV…" : "Type on the TV…";
 }
@@ -379,6 +388,75 @@ $("#btn-type").addEventListener("click", (e) => {
   form.hidden = !form.hidden;
   e.currentTarget.setAttribute("aria-expanded", String(!form.hidden));
   if (!form.hidden) $("#type-text").focus();
+});
+
+// --- Input sheet -------------------------------------------------------------
+// Like the Input button on the TV's own remote: every input the TV lists, named the way
+// the TV names it, and a tap switches straight to it (no PC display or sound steps).
+
+function portName(id) {
+  return String(id).replace(/_/g, " ");
+}
+
+function renderInputList() {
+  const box = $("#input-list");
+  const tv = (state && state.tv) || {};
+  const list = tv.inputs || [];
+  box.replaceChildren();
+  if (!list.length) {
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = tv.online ? "The TV hasn't listed its inputs yet." : "The TV is off.";
+    box.append(p);
+    return;
+  }
+  for (const d of list) {
+    const now = d.id === tv.input;
+    const b = document.createElement("button");
+    b.className = "input-row";
+    b.classList.toggle("active", now);
+    b.classList.toggle("unplugged", !d.connected);
+    const name = document.createElement("b");
+    name.textContent = d.label || portName(d.id);
+    const sub = document.createElement("small");
+    const port = portName(d.id);
+    sub.textContent = [name.textContent === port ? "" : port,
+      now ? "On now" : d.connected ? "" : "Nothing plugged in"].filter(Boolean).join(" · ");
+    b.append(name, sub);
+    b.addEventListener("click", () => {
+      closeInputs();
+      if (!now) act("/api/tv/input", { id: d.id, manual: true });
+    });
+    box.append(b);
+  }
+}
+
+function openInputs() {
+  buzz();
+  renderInputList();
+  $("#input-sheet").hidden = false;
+  refresh();
+}
+
+function closeInputs() {
+  $("#input-sheet").hidden = true;
+}
+
+$("#btn-input").addEventListener("click", openInputs);
+$("#input-close").addEventListener("click", closeInputs);
+$("#input-sheet").addEventListener("click", (e) => { if (e.target.id === "input-sheet") closeInputs(); });
+
+// --- Find remote -------------------------------------------------------------
+// The Streamer rings its remote over Bluetooth for a few seconds; each tap rings again.
+
+let ringTimer = 0;
+$("#btn-findremote").addEventListener("click", async (e) => {
+  const b = e.currentTarget;
+  if (await act("/api/tv/findremote", {}, "Ringing the Streamer remote…")) {
+    b.classList.add("ringing");
+    clearTimeout(ringTimer);
+    ringTimer = setTimeout(() => b.classList.remove("ringing"), 10000);
+  }
 });
 
 // --- Game Night --------------------------------------------------------------
