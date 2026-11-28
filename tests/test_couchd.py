@@ -255,6 +255,16 @@ class Server(WebCase):
         self.assertEqual(self.request("POST", "/api/tv", {"action": "up"})[0], 401)
         self.assertFalse(self.request("GET", "/api/me")[1]["authed"])
 
+    def test_me_says_busy_to_this_pc(self):
+        # couch-update asks from 127.0.0.1 so it never restarts couchd mid-scene.
+        self.assertIs(self.request("GET", "/api/me")[1]["busy"], False)
+        saved = couchd.JOB.snapshot
+        couchd.JOB.snapshot = lambda: {"running": True}
+        try:
+            self.assertIs(self.request("GET", "/api/me")[1]["busy"], True)
+        finally:
+            couchd.JOB.snapshot = saved
+
     def test_post_needs_header(self):
         self.assertEqual(self.request("POST", "/api/login", {"pin": self.pin}, header=False)[0], 403)
 

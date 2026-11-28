@@ -95,6 +95,38 @@ The firewall needs the port open to the LAN:
 sudo ufw allow from 10.0.0.0/24 to any port 8787 proto tcp
 ```
 
+## Auto-update
+
+`couch-update` keeps the PC on the newest Couch Command from GitHub, so a change pushed from
+anywhere (the phone included) goes live by itself. Turn it on once, at the desk:
+
+```sh
+cd ~/Work/couch-command && git pull && python3 couch-update install
+```
+
+Every 2 minutes a user timer (`couch-update.timer`) runs `couch-update check`. When GitHub has
+a new commit, it goes live only if:
+
+- this checkout has no uncommitted changes and no commits GitHub lacks (it only fast-forwards;
+  work at the desk is never overwritten),
+- the new commit's own tests pass, run in a throwaway copy before the checkout is touched,
+- no scene is running (couchd tells 127.0.0.1 `busy` in `/api/me`); otherwise it waits for the next check,
+- couchd answers on 127.0.0.1 after the restart. If it doesn't, the checkout goes back to the
+  commit it was on and couchd restarts on that.
+
+A commit that fails is held back and not tried again; the next push is. A couchd that was
+stopped on purpose stays stopped (it starts on the new code next time).
+
+```sh
+python3 couch-update status          # last check, last update, anything held back
+python3 couch-update check --retry   # try a held-back commit again
+python3 couch-update remove          # turn it off
+journalctl --user -u couch-update    # the full log
+```
+
+The PC has to fetch from GitHub without a password prompt (install checks this first);
+with the GitHub CLI: `gh auth login`, then `gh auth setup-git`.
+
 ## Security
 
 - Answers only private and loopback addresses.
@@ -118,4 +150,5 @@ The display flag and audio profiles match `~/.local/bin/video-toggle-tv` and `au
 
 ```sh
 python3 -I tests/test_couchd.py
+python3 -I tests/test_update.py
 ```

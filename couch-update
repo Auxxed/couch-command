@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+"""Couch Command auto-update: keeps this PC on the newest Couch Command from GitHub.
+
+  couch-update install          turn it on: a user timer runs `couch-update check` every 2 minutes
+  couch-update check            look once; if GitHub has something new, test it, pull it, restart
+  couch-update check --retry    the same, but also try a commit that was held back
+  couch-update status           what the last checks did
+  couch-update remove           turn it off
+
+A new commit goes live only when:
+  - this checkout has no uncommitted changes and no commits GitHub lacks (it only fast-forwards),
+  - the new commit's own tests pass, run in a throwaway copy before the checkout is touched,
+  - no scene (Game Night, Back to desk...) is running; then it waits for the next check,
+  - couchd answers on 127.0.0.1 after the restart. If it doesn't, the checkout goes back
+    to the commit it was on and couchd restarts on that.
+A commit that fails is held back and not tried again; the next push is.
+State lives in $XDG_STATE_HOME/couch-command/update.json. Standard library only.
+"""
+
+import datetime
+import fcntl
+import http.client
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+REPO = os.path.dirname(os.path.realpath(__file__))
+HOME = os.path.expanduser("~")
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "couch-command")
+STATE = os.path.join(STATE_DIR, "update.json")
+LOCK = os.path.join(STATE_DIR, "update.lock")
+UNIT_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "systemd", "user")
+UNIT = "couch-update"
+SERVICE = "couch-command"
+PORT = int(os.environ.get("COUCH_PORT", "8787"))
+HEALTH_WAIT = float(os.environ.get("COUCH_UPDATE_WAIT", "20"))   # seconds for couchd to answer
+TEST_TIMEOUT = 300
+EVERY = "2min"
+# Never sit on a password prompt: a timer has no one to type it.
+GIT_ENV = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never",
+           "GIT_SSH_COMMAND": os.environ.get("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")}
+
+
+class Fail(Exception):
+    pass
+
+
+def last_line(text):
+    lines = [ln.strip() for ln in (text or "").strip().splitlines() if ln.strip()]
+    return lines[-1] if lines else ""
+
+
+def run_git(*args, timeout=60):
+    return subprocess.run(["git", "-C", REPO, *args], capture_output=True, text=True,
+                          env=GIT_ENV, timeout=timeout)
+
+
+def git(*args, timeout=60):
+    r = run_git(*args, timeout=timeout)
+    if r.returncode:
+        raise Fail(f"git {args[0]} failed: {last_line(r.stderr or r.stdout) or r.returncode}")
+    return r.stdout.strip()
+
+
+def is_ancestor(a, b):
+    return run_git("merge-base", "--is-ancestor", a, b).returncode == 0
+
+
+def systemctl(*args):
+    return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=90)
+
+
+def short(commit):
+    return commit[:7]
+
+
+def now():
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            st = json.load(f)
+        return st if isinstance(st, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(st):
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f, indent=1)
+    os.replace(tmp, STATE)
+
+
+def note(st, message, code=0):
+    st["checked"] = now()
+    st["result"] = message
+    save_state(st)
+    print(message, flush=True)
+    return code
+
+
+def hold(st, commit, subject, why, log=""):
+    st["held"] = {"commit": commit, "subject": subject, "why": why, "time": now()}
+    if log:
+        print(log, flush=True)
+    return note(st, f"held back {short(commit)} ({subject}): {why}", 1)
+
+
+# --- couchd ------------------------------------------------------------------------------
+
+def ask_couchd():
+    """/api/me from loopback: {"ok": true, "busy": ...} or None if couchd doesn't answer."""
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=2)
+    try:
+        c.request("GET", "/api/me")
+        r = c.getresponse()
+        data = json.loads(r.read() or b"{}")
+        return data if r.status == 200 and data.get("ok") else None
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    finally:
+        c.close()
+
+
+def answering():
+    """couchd answers twice in a row, a second apart, within HEALTH_WAIT."""
+    deadline = time.monotonic() + HEALTH_WAIT
+    streak = 0
+    while time.monotonic() < deadline:
+        streak = streak + 1 if ask_couchd() else 0
+        if streak == 2:
+            return True
+        time.sleep(1 if streak else 0.5)
+    return False
+
+
+def unit_state(unit):
+    return systemctl("is-active", unit).stdout.strip()
+
+
+def wanted():
+    """couchd should be running: it is (or is coming back after a crash), or it gave up
+    crashing while the desktop session is up. Stopped on purpose or no session: leave it off."""
+    state = unit_state(SERVICE)
+    return state in ("active", "activating", "reloading") or (
+        state == "failed" and unit_state("graphical-session.target") == "active")
+
+
+def restart():
+    """(Re)start couchd on what's checked out now. True once it answers, False if it doesn't."""
+    systemctl("reset-failed", SERVICE)
+    r = systemctl("restart", SERVICE)
+    if r.returncode:
+        print(f"systemctl: {last_line(r.stderr) or r.returncode}", flush=True)
+        return False
+    return answering()
+
+
+# --- testing a commit before it goes live --------------------------------------------------
+
+def test_commit(commit):
+    """(True, "") or (False, why, output). Runs the commit's own tests in a throwaway copy."""
+    tmp = tempfile.mkdtemp(prefix="couch-update-")
+    try:
+        r = subprocess.run(["git", "-C", REPO, "archive", "--format=tar", commit],
+                           capture_output=True, env=GIT_ENV, timeout=60)
+        if r.returncode:
+            return False, "git archive failed", r.stderr.decode(errors="replace")
+        with tarfile.open(fileobj=io.BytesIO(r.stdout)) as t:
+            t.extractall(tmp, filter="data")
+        code = [name for name in ("couchd.py", "couch-update") if os.path.isfile(os.path.join(tmp, name))]
+        steps = [("compiling", [sys.executable, "-I", "-m", "py_compile", *code])]
+        tests = os.path.join(tmp, "tests")
+        if os.path.isdir(tests):
+            for name in sorted(os.listdir(tests)):
+                if name.startswith("test_") and name.endswith(".py"):
+                    steps.append((f"tests/{name}", [sys.executable, "-I", os.path.join("tests", name)]))
+        for what, cmd in steps:
+            try:
+                r = subprocess.run(cmd, cwd=tmp, capture_output=True, text=True, timeout=TEST_TIMEOUT,
+                                   stdin=subprocess.DEVNULL)
+            except subprocess.TimeoutExpired:
+                return False, f"{what} took over {TEST_TIMEOUT // 60} min", ""
+            if r.returncode:
+                output = (r.stdout + r.stderr).strip().splitlines()
+                return False, f"{what} failed", "\n".join(output[-25:])
+        return True, "", ""
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# --- check ---------------------------------------------------------------------------------
+
+def check(retry=False):
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    with open(LOCK, "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("another check is running", flush=True)
+            return 0
+        st = load_state()
+        if retry:
+            st.pop("held", None)
+        try:
+            return _check(st)
+        except Fail as e:
+            return note(st, str(e), 1)
+        except subprocess.TimeoutExpired as e:
+            return note(st, f"timed out: {' '.join(map(str, e.cmd[:5]))}", 1)
+
+
+def _check(st):
+    branch = run_git("symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip()
+    if not branch:
+        raise Fail(f"{REPO} isn't on a branch; nothing pulled")
+    upstream = run_git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}").stdout.strip()
+    if not upstream:
+        raise Fail(f"{branch} doesn't follow a GitHub branch; nothing pulled")
+    r = run_git("fetch", "--quiet", upstream.split("/", 1)[0], timeout=90)
+    if r.returncode:
+        raise Fail(f"couldn't fetch from GitHub: {last_line(r.stderr) or r.returncode}")
+
+    head = git("rev-parse", "HEAD")
+    new = git("rev-parse", "@{u}")
+    if head == new:
+        return note(st, f"up to date at {short(head)}")
+    if is_ancestor(new, head):
+        return note(st, f"this PC has commits GitHub doesn't ({short(head)}); push them. Nothing pulled")
+    if not is_ancestor(head, new):
+        raise Fail(f"this PC ({short(head)}) and GitHub ({short(new)}) have both moved on; "
+                   "sort it out at the desk. Nothing pulled")
+    if git("status", "--porcelain", "--untracked-files=no"):
+        raise Fail(f"uncommitted changes in {REPO}; commit or stash them. Nothing pulled")
+
+    subject = git("log", "-1", "--format=%s", new)
+    held = st.get("held") or {}
+    if held.get("commit") == new:
+        return note(st, f"{short(new)} is held back ({held.get('why')}); waiting for a newer push")
+
+    print(f"testing {short(new)}: {subject}", flush=True)
+    ok, why, log = test_commit(new)
+    if not ok:
+        return hold(st, new, subject, why, log)
+
+    me = ask_couchd()
+    if me and me.get("busy"):
+        return note(st, f"{short(new)} passed its tests; a scene is running, so it goes live next check")
+
+    git("merge", "--ff-only", "--quiet", new)
+    changed = git("diff", "--name-only", head, new).splitlines()
+    if any(name.endswith((".service", ".timer")) for name in changed):
+        systemctl("daemon-reload")
+
+    up = restart() if wanted() else None
+    if up is False:
+        git("reset", "--hard", "--quiet", head)
+        back = restart()
+        return hold(st, new, subject, f"couchd didn't come back on it; went back to {short(head)}"
+                    + ("" if back else ", which didn't come back either"))
+
+    st.pop("held", None)
+    st["last_update"] = {"time": now(), "from": head, "to": new, "subject": subject}
+    return note(st, f"updated {short(head)} -> {short(new)}: {subject}"
+                + ("" if up else " (couchd isn't running; it starts on this next time)"))
+
+
+# --- install / status / remove ---------------------------------------------------------------
+
+def unit_files():
+    python = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+    script = os.path.realpath(__file__).replace("%", "%%")
+    service = f"""[Unit]
+Description=Couch Command: update from GitHub
+
+[Service]
+Type=oneshot
+ExecStart={python} -I "{script}" check
+"""
+    timer = f"""[Unit]
+Description=Couch Command: check GitHub for updates every {EVERY}
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec={EVERY}
+
+[Install]
+WantedBy=timers.target
+"""
+    return {f"{UNIT}.service": service, f"{UNIT}.timer": timer}
+
+
+def install():
+    if not shutil.which("systemctl"):
+        print("systemctl isn't here; auto-update needs systemd.", file=sys.stderr)
+        return 1
+    upstream = run_git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}").stdout.strip()
+    if not upstream:
+        print(f"{REPO} isn't on a branch that follows GitHub.", file=sys.stderr)
+        return 1
+    r = run_git("fetch", "--quiet", upstream.split("/", 1)[0], timeout=90)
+    if r.returncode:
+        print(f"This PC can't fetch from GitHub without a password prompt:\n  {last_line(r.stderr)}\n"
+              "Fix that first (with the GitHub CLI: gh auth login, then gh auth setup-git), "
+              "then run install again.", file=sys.stderr)
+        return 1
+    os.makedirs(UNIT_DIR, exist_ok=True)
+    for name, text in unit_files().items():
+        with open(os.path.join(UNIT_DIR, name), "w") as f:
+            f.write(text)
+    systemctl("daemon-reload")
+    r = systemctl("enable", "--now", f"{UNIT}.timer")
+    if r.returncode:
+        print(f"couldn't start the timer: {last_line(r.stderr)}", file=sys.stderr)
+        return 1
+    head = git("rev-parse", "--short", "HEAD")
+    new = git("rev-parse", "--short", "@{u}")
+    print(f"Auto-update is on: every {EVERY} this PC checks {upstream} (GitHub is on {new}, "
+          f"this PC on {head}).\nSee what it did: python3 {os.path.realpath(__file__)} status")
+    return 0
+
+
+def remove():
+    systemctl("disable", "--now", f"{UNIT}.timer")
+    for name in unit_files():
+        try:
+            os.remove(os.path.join(UNIT_DIR, name))
+        except FileNotFoundError:
+            pass
+    systemctl("daemon-reload")
+    print("Auto-update is off. Pull by hand: git pull, then systemctl --user restart couch-command")
+    return 0
+
+
+def when(stamp):
+    try:
+        t = datetime.datetime.fromisoformat(stamp)
+    except (TypeError, ValueError):
+        return stamp or "?"
+    fmt = "%-I:%M %p" if t.date() == datetime.date.today() else "%b %-d, %-I:%M %p"
+    return t.strftime(fmt)
+
+
+def status():
+    on = shutil.which("systemctl") and systemctl("is-enabled", "--quiet", f"{UNIT}.timer").returncode == 0
+    print(f"Auto-update: {'on, every ' + EVERY if on else 'off'}")
+    st = load_state()
+    if st.get("checked"):
+        print(f"Last check:  {when(st['checked'])}, {st.get('result', '')}")
+    last = st.get("last_update")
+    if last:
+        print(f"Last update: {when(last.get('time'))}, {short(last.get('from', ''))} -> "
+              f"{short(last.get('to', ''))}: {last.get('subject', '')}")
+    held = st.get("held")
+    if held:
+        print(f"Held back:   {short(held.get('commit', ''))} ({held.get('subject', '')}): {held.get('why', '')}\n"
+              "             The next push is tried; `couch-update check --retry` tries this one again.")
+    if not st:
+        print("No checks yet.")
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    cmd = args[0] if args else ""
+    if cmd == "check":
+        return check(retry="--retry" in args)
+    if cmd == "install":
+        return install()
+    if cmd == "status":
+        return status()
+    if cmd == "remove":
+        return remove()
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

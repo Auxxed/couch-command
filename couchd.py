@@ -1656,7 +1656,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not path.startswith("/api/"):
             return self.static(path)
         if path == "/api/me":
-            return self.json({"ok": True, "authed": self.authed()})
+            me = {"ok": True, "authed": self.authed()}
+            if self.client_address[0] in ("127.0.0.1", "::1"):
+                # For couch-update on this PC: don't restart in the middle of a scene.
+                me["busy"] = JOB.snapshot()["running"]
+            return self.json(me)
         if not self.authed():
             return self.error(401, "sign in first")
         if path == "/api/state":
