@@ -3,19 +3,24 @@
 # Sunshine captures a virtual screen, BEDROOM, so a game streamed to bed never takes
 # over the desk monitors. Sunshine's "Steam" app runs this as its prep command.
 #
-#   bedroom-stream screen   make sure the BEDROOM screen exists (at login, and before a stream)
-#   bedroom-stream start    keep the PC awake, open Big Picture on the BEDROOM screen
-#   bedroom-stream stop     close Big Picture, let the PC idle again if it could before
-#   bedroom-stream watch    (started by start, runs until stop) while a stream is on, moves
-#                           new game windows onto BEDROOM (games open where they were last,
-#                           often a desk monitor); with no stream for a while (leaving
-#                           Moonlight without quitting never runs stop) lets the PC idle again
+#   bedroom-stream screen    make the BEDROOM screen if it's missing (Desktop app, before a stream)
+#   bedroom-stream unscreen  take BEDROOM away: windows on it go to the desk, Steam's own to the tray
+#   bedroom-stream start     make BEDROOM, keep the PC awake, open Big Picture on it
+#   bedroom-stream stop      close Big Picture, let the PC idle again if it could before, then
+#                            (in the background) take BEDROOM away once Big Picture is gone
+#   bedroom-stream watch     (started by start, runs until stop) while a stream is on, moves
+#                            new game windows onto BEDROOM (games open where they were last,
+#                            often a desk monitor); with no stream for a while (leaving
+#                            Moonlight without quitting never runs stop) lets the PC idle again;
+#                            if Sunshine itself goes away, cleans up as stop would
 #
-# Sunshine picks the screen by its place in Wayland's output list (output_name in
-# ~/.config/sunshine/sunshine.conf), so BEDROOM is made right after the desk monitors at
-# login and kept: it is then number 2 even when the living-room TV comes on later.
-# The Steam Controller talks to the PC through its dongle, so the stream is only picture
-# and sound; Steam handles the controller as at the desk.
+# BEDROOM exists only while a stream is set up. A screen nobody sees that stays around
+# swallows the mouse: it sits apart from the desk monitors, so once the pointer or focus
+# lands there (a window opening there, Steam's library coming back after Big Picture),
+# moving the mouse can't bring it back. Sunshine finds it by name (output_name in
+# ~/.config/sunshine/sunshine.conf), so making it just before the stream is fine.
+# The Steam Controller talks to the PC through its dongle, so in the bedroom the stream is
+# only picture and sound; a phone's controls come through Sunshine's virtual pad.
 
 set -u
 OUT=BEDROOM
@@ -34,12 +39,58 @@ screen() {
   fi
 }
 
+desk_monitor() {   # the biggest desk monitor
+  hyprctl monitors -j | jq -r --arg o "$OUT" \
+    '[.[] | select(.name != $o and .width > 0)] | max_by(.width) | .name // empty'
+}
+
+unscreen() {
+  local bed desk clients addr
+  bed=$(hyprctl monitors -j | jq --arg o "$OUT" '.[] | select(.name == $o) | .id')
+  [ -n "$bed" ] || return 0
+  desk=$(desk_monitor)
+  clients=$(hyprctl clients -j) || return 0
+  # Removing a screen sends its workspace to another monitor, where windows would hide on
+  # a workspace nobody looks at; so they go to the desk's own workspace first. Steam's
+  # library window only came back because Big Picture closed: to the tray with it.
+  for addr in $(jq -r --argjson bed "$bed" '.[] | select(.monitor == $bed and .class == "steam"
+      and .title != "Steam Big Picture Mode") | .address' <<<"$clients"); do
+    hyprctl dispatch "hl.dsp.window.close({ window = 'address:$addr' })" >/dev/null
+  done
+  if [ -n "$desk" ]; then
+    for addr in $(jq -r --argjson bed "$bed" '.[] | select(.mapped and .monitor == $bed
+        and (.class != "steam" or .title == "Steam Big Picture Mode")) | .address' <<<"$clients"); do
+      hyprctl dispatch "hl.dsp.window.move({ monitor = '$desk', window = 'address:$addr' })" >/dev/null
+    done
+  fi
+  hyprctl output remove "$OUT" >/dev/null
+  # Focus (and the mouse pointer) back on the biggest desk monitor.
+  [ -n "$desk" ] && hyprctl dispatch "hl.dsp.focus({ monitor = '$desk' })" >/dev/null
+  return 0
+}
+
+# Once Big Picture has gone (and Steam has put its library window back up), take the
+# screen away, unless a new stream has started meanwhile.
+finish() {
+  for _ in $(seq 1 20); do
+    [ -n "$(big_picture)" ] || break
+    sleep 0.5
+  done
+  sleep 3
+  [ -f "$STATE/session" ] && return 0
+  unscreen
+}
+
 big_picture() {
   hyprctl clients -j | jq -r '.[] | select(.title == "Steam Big Picture Mode") | .address' | head -1
 }
 
 busy() {
   curl -s -m 3 http://127.0.0.1:47989/serverinfo | grep -q SUNSHINE_SERVER_BUSY
+}
+
+alive() {
+  curl -s -m 3 -o /dev/null http://127.0.0.1:47989/serverinfo
 }
 
 # Nobody touches the desk while someone plays from bed: no screensaver or lock on the game.
@@ -166,13 +217,15 @@ stop() {
   fi
   give_back_idle
   # Focus (and the mouse pointer) back on the biggest desk monitor.
-  desk=$(hyprctl monitors -j | jq -r --arg o "$OUT" '[.[] | select(.name != $o)] | max_by(.width) | .name // empty')
+  desk=$(desk_monitor)
   [ -n "$desk" ] && hyprctl dispatch "hl.dsp.focus({ monitor = '$desk' })" >/dev/null
+  # Sunshine waits for this command, and Big Picture takes a few seconds to go.
+  setsid "$0" finish </dev/null >/dev/null 2>&1 &
   exit 0
 }
 
 watch() {
-  local quiet=0
+  local quiet=0 gone=0
   echo $$ > "$STATE/watch.pid"
   trap 'rm -f "$STATE/watch.pid"' EXIT
   LAST_TARGET=$(steam_target)   # only follow switches from now on
@@ -180,6 +233,7 @@ watch() {
     sleep 2
     if busy; then
       quiet=0
+      gone=0
       take_idle
       move_new_windows
       fill_screen
@@ -187,14 +241,23 @@ watch() {
     else
       quiet=$((quiet + 2))
       [ "$quiet" -ge "$IDLE_GIVE_BACK" ] && give_back_idle
+      # Sunshine quit (its tray menu) or crashed mid-stream: nobody will run stop.
+      if alive; then gone=0; else gone=$((gone + 2)); fi
+      if [ "$gone" -ge 30 ]; then
+        rm -f "$STATE/session" "$STATE/known"
+        give_back_idle
+        finish
+      fi
     fi
   done
 }
 
 case "${1:-}" in
   screen) screen ;;
+  unscreen) unscreen ;;
   start) start ;;
   stop) stop ;;
+  finish) finish ;;
   watch) watch ;;
-  *) sed -n '2,16p' "$0"; exit 2 ;;
+  *) sed -n '2,23p' "$0"; exit 2 ;;
 esac
