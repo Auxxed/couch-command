@@ -546,3 +546,672 @@ function peakDelay() {
   if (peak.stateId === COOLING) return 2500;
   return 5000;
 }
+
+function schedulePeak(ms) {
+  clearTimeout(peakTimer);
+  if (document.hidden || $("#app").hidden) return;
+  peakTimer = setTimeout(pollPeak, ms ?? peakDelay());
+}
+
+function stopPeak() {
+  clearTimeout(peakTimer);
+  clearInterval(peakTick);
+  peakTick = 0;
+}
+
+function takePeak(next) {
+  const was = peak && peak.connected ? peak.stateId : null;
+  peak = next;
+  peakEndsAt = peakHeating(next) && next.left != null ? Date.now() + next.left * 1000 : 0;
+  peakTotal = next && next.total ? next.total : 0;
+  if (peakPending >= 0 && next && (next.profile === peakPending || Date.now() > peakPendingUntil)) peakPending = -1;
+  renderPeak();
+  // Only a change seen here counts: opening the page on a Ready Peak stays quiet.
+  if (was !== null && was !== READY && next && next.connected && next.stateId === READY) peakReady();
+}
+
+function peakReady() {
+  try {
+    if (navigator.vibrate) navigator.vibrate([90, 70, 90, 70, 260]);
+  } catch { /* vibration not allowed yet */ }
+  const card = $("#peak-card");
+  card.classList.remove("ding");
+  void card.offsetWidth;
+  card.classList.add("ding");
+  toast(`${peakKind(peak)} ready`);
+}
+
+$("#peak-card").addEventListener("animationend", (e) => {
+  if (e.animationName === "ding") e.currentTarget.classList.remove("ding");
+});
+
+function fmtLeft(s) {
+  s = Math.max(0, Math.ceil(s));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+function renderPeak() {
+  const p = peak;
+  const box = $("#peak");
+  // No QuickPuff on the PC: no card at all.
+  box.hidden = !p || !p.running;
+  if (box.hidden) {
+    peakEndsAt = 0;
+    drawPeakTimer();  // stops the countdown tick
+    renderLights();
+    return;
+  }
+  const card = $("#peak-card");
+  const live = p.connected;
+  const id = live ? p.stateId : null;
+  const heating = peakHeating(p);
+  const locked = peakCycle(p);
+  // Profiles work while connected, and while resting (picking one wakes the Peak).
+  const usable = !p.error && (live || p.resting) && p.profiles && p.profiles.length > 0;
+  const current = peakPending >= 0 ? peakPending : p.profile;
+  const tint = (p.profiles || []).find((q) => q.index === current);
+
+  $("#peak-title").textContent = peakKind(p);
+  card.classList.toggle("quiet", !live);
+  card.classList.toggle("heating", heating);
+  card.classList.toggle("preheat", id === PREHEAT);
+  card.classList.toggle("ready", id === READY);
+  if (tint && tint.color) card.style.setProperty("--tint", tint.color);
+  else card.style.removeProperty("--tint");
+
+  let state = p.state || "Unknown";
+  if (!live) {
+    state = p.error ? "QuickPuff isn't answering"
+      : p.handedOff ? "On another computer"
+      : p.resting ? "Resting" : "Not connected";
+  }
+  $("#peak-state").textContent = p.demo ? `${state} · demo` : state;
+  $("#peak-dot").className = "dot" + (id === PREHEAT ? " warm" : id === COOLING ? " cool" : live ? " on" : "");
+
+  const batt = $("#peak-batt");
+  batt.hidden = p.battery == null || !!p.error || !(live || p.resting);  // no stale readings
+  if (!batt.hidden) {
+    $("#peak-batt-text").textContent = `${p.battery}%`;
+    $("#peak-batt-level").setAttribute("width", String(Math.max(1, 12 * p.battery / 100)));
+    $("#peak-bolt").hidden = !p.charging;
+    batt.classList.toggle("charging", p.charging);
+    batt.classList.toggle("low", !p.charging && p.battery <= 15);
+  }
+
+  $("#peak-live").hidden = !live;
+  $("#peak-temp").textContent = p.temp != null ? `${p.temp}°${p.units}` : "—";
+
+  let note = "";
+  if (p.resting && !p.error) note = "Resting to save its battery. Picking a profile wakes it.";
+  else if (locked) note = "Profiles stay put while it heats.";
+  else if (live && p.cleanDue) note = "Due for a clean.";
+  $("#peak-note").textContent = note;
+  $("#peak-note").hidden = !note;
+
+  $("#peak-stop").hidden = !heating;
+
+  drawPeakChips(p, usable, locked, current);
+  drawPeakTimer();
+  if (peakEndsAt && !peakTick) peakTick = setInterval(drawPeakTimer, 250);
+  renderLights();
+}
+
+function drawPeakTimer() {
+  const on = peakEndsAt > 0 && peakHeating(peak) && !document.hidden;
+  $("#peak-timer").hidden = !on;
+  $("#peak-bar").hidden = !on;
+  if (!on) {
+    clearInterval(peakTick);
+    peakTick = 0;
+    return;
+  }
+  const left = Math.max(0, (peakEndsAt - Date.now()) / 1000);
+  const preheat = peak.stateId === PREHEAT;
+  $("#peak-left").textContent = fmtLeft(left);
+  $("#peak-left-label").textContent = preheat ? (left > 0 ? "to ready" : "almost ready") : "left";
+  const done = peakTotal > 0 ? 1 - left / peakTotal : 0;
+  $("#peak-fill").style.width = `${Math.round(Math.min(1, Math.max(0, done)) * 1000) / 10}%`;
+}
+
+function drawPeakChips(p, usable, locked, current) {
+  const box = $("#peak-profiles");
+  box.hidden = !usable;
+  const key = usable ? JSON.stringify([p.profiles, p.units, locked, current]) : "";
+  if (key === peakChipsKey) return;  // rebuilding mid-tap would swallow the tap
+  peakChipsKey = key;
+  if (!usable) {
+    box.replaceChildren();
+    return;
+  }
+  box.replaceChildren(...p.profiles.map((q) => {
+    const b = document.createElement("button");
+    const on = q.index === current;
+    b.className = on ? "peak-chip on" : "peak-chip";
+    b.disabled = locked;
+    b.setAttribute("aria-pressed", String(on));
+    if (q.color) b.style.setProperty("--chip", q.color);
+    const name = document.createElement("b");
+    name.textContent = q.name;
+    const sub = document.createElement("small");
+    sub.textContent = [q.temp != null ? `${q.temp}°${p.units}` : "", q.time ? `${q.time} s` : ""]
+      .filter(Boolean).join(" · ");
+    const text = document.createElement("span");
+    text.append(name, sub);
+    b.append(document.createElement("i"), text);
+    b.addEventListener("click", () => pickProfile(q));
+    return b;
+  }));
+}
+
+async function pickProfile(q) {
+  if (!peak || peakCycle(peak) || q.index === (peakPending >= 0 ? peakPending : peak.profile)) return;
+  buzz();
+  peakPending = q.index;
+  peakPendingUntil = Infinity;  // a resting Peak takes a few seconds to wake
+  renderPeak();
+  try {
+    await api("/api/peak/profile", { index: q.index });
+    peakPendingUntil = Date.now() + 4000;
+  } catch (e) {
+    peakPending = -1;
+    renderPeak();
+    toast(e.message, true);
+  }
+  schedulePeak(300);
+}
+
+// --- Peak lights (QuickPuff's Lights tab) ------------------------------------
+// Optimistic like QuickPuff's panel: a change shows at once, holds a moment
+// after couchd takes it so a poll can't flick it back, and snaps back with a
+// toast if couchd says no. Sliders and steppers send once the finger settles.
+
+const LT_SWATCHES = ["#3b9eff", "#3dd68c", "#ff4d4d", "#ffffff", "#ff6a1a", "#a855f7", "#f6d32d", "#99ffff"];
+const LT_STYLES = [["fade", "Fade"], ["spin", "Spin"], ["breathe", "Breathe"], ["disco", "Disco"],
+  ["split", "Split"], ["fill", "Fill"], ["lava", "Lava"], ["confetti", "Confetti"]];
+const LT_PROXY_STYLES = ["fade", "spin", "disco", "split", "fill"];
+const LT_PALETTES = [
+  { name: "Rainbow", colors: ["#ff0000", "#ffaa00", "#f6f600", "#00e05a", "#0080ff", "#a020ff"] },
+  { name: "Sunset", colors: ["#ff2d55", "#ff6a1a", "#ffb000"] },
+  { name: "Ocean", colors: ["#0040ff", "#00b4ff", "#00ffd0"] },
+  { name: "Vapor", colors: ["#ff4fa3", "#a855f7", "#3b9eff"] },
+  { name: "Fire", colors: ["#ff1a00", "#ff5a00", "#ffae00"] },
+  { name: "Forest", colors: ["#1f8f3a", "#8fd400", "#00c090"] },
+];
+const LT_STOPS = [60, 300, 600, 900, 1800, 3600, 7200, 14400, 28800];
+const LT_HOLD = 2500;  // ms a change outranks the status after couchd took it
+
+const ltPending = {};  // field -> { v, until }
+// The cycle editor, seeded from the current profile's cycle (QuickPuff's seedCycle).
+const ltEdit = { style: "fade", colors: LT_PALETTES[0].colors.slice(), tempo: 0.5, inhale: false };
+let ltEditFor = -1;
+let ltSeenCycle = "";
+let ltCycleTimer = 0, ltBrightTimer = 0, ltTimeoutTimer = 0;
+let ltBrightLive = null, ltTimeoutLive = null;  // a slider or stepper still moving
+let ltBrightDrag = false, ltTempoDrag = false;
+let ltSentBright = { level: -1, at: 0 };
+const ltKeys = {};
+let ltOpen = false;
+try { ltOpen = localStorage.getItem("couch-lights-open") === "1"; } catch { /* storage off */ }
+
+const ltStyles = () => (peak && peak.family === "proxy"
+  ? LT_STYLES.filter(([v]) => LT_PROXY_STYLES.includes(v)) : LT_STYLES);
+
+function ltHeld(field, fallback) {
+  const p = ltPending[field];
+  if (!p) return fallback;
+  if (Date.now() > p.until) {
+    delete ltPending[field];
+    return fallback;
+  }
+  return p.v;
+}
+
+// Send one change; `fields` are what the card shows meanwhile. True if couchd took it.
+async function ltSend(fields, path, body) {
+  const marks = Object.entries(fields).map(([k, v]) => {
+    const mark = { v, until: Infinity };
+    ltPending[k] = mark;
+    return [k, mark];
+  });
+  renderLights();
+  let ok = true;
+  try {
+    await api(path, body);
+    const until = Date.now() + LT_HOLD;
+    for (const [k, m] of marks) if (ltPending[k] === m) m.until = until;
+  } catch (e) {
+    ok = false;
+    for (const [k, m] of marks) if (ltPending[k] === m) delete ltPending[k];
+    toast(e.message, true);
+  }
+  renderLights();
+  schedulePeak(300);
+  return ok;
+}
+
+function ltProfile() {
+  if (!peak) return null;
+  const i = peakPending >= 0 ? peakPending : peak.profile;
+  return (peak.profiles || []).find((q) => q.index === i) || null;
+}
+
+function ltState() {
+  const p = peak, prof = ltProfile(), i = prof ? prof.index : -1;
+  return {
+    i, prof,
+    lantern: ltHeld("lantern", p.lantern),
+    brightness: ltBrightLive ?? ltHeld("brightness", p.brightness),
+    stealth: ltHeld("stealth", p.stealth),
+    timeout: ltTimeoutLive ?? ltHeld("timeout", p.lanternTimeout || 1800),
+    theme: ltHeld("theme", p.themeLight),
+    music: ltHeld("music", p.musicLight),
+    visualizer: ltHeld("visualizer", p.visualizer),
+    color: prof ? ltHeld(`color:${i}`, prof.color) : null,
+    cycleOn: prof ? ltHeld(`cycle:${i}`, !!prof.cycle) : false,
+    lightId: prof ? ltHeld(`light:${i}`, prof.lightId) : null,
+  };
+}
+
+function ltSeed(prof) {
+  if (!prof) return;
+  const c = prof.cycle;
+  const key = JSON.stringify(c);
+  if (prof.index === ltEditFor) {
+    // Don't overwrite edits on their way to the Peak.
+    if (key === ltSeenCycle || ltCycleTimer || ltPending[`cycle:${prof.index}`]) return;
+  } else {
+    clearTimeout(ltCycleTimer);  // edits were for the other profile
+    ltCycleTimer = 0;
+  }
+  ltEditFor = prof.index;
+  ltSeenCycle = key;
+  if (!c) return;
+  if (ltStyles().some(([v]) => v === c.style)) ltEdit.style = c.style;
+  if (c.colors.length) ltEdit.colors = c.colors.slice(0, 6);
+  ltEdit.tempo = Math.max(0.1, Math.min(1, c.tempo));
+  ltEdit.inhale = c.inhale;
+}
+
+function ltLight(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  return (0.299 * (n >> 16) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255)) / 255 > 0.62;
+}
+
+function ltStopIndex(seconds) {
+  let best = 0;
+  LT_STOPS.forEach((s, i) => { if (Math.abs(s - seconds) < Math.abs(LT_STOPS[best] - seconds)) best = i; });
+  return best;
+}
+
+function ltFormat(seconds) {
+  const m = Math.round(seconds / 60);
+  if (m < 60) return `${m} min`;
+  const h = Math.floor(m / 60), r = m % 60;
+  return `${h} h${r ? ` ${r} min` : ""}`;
+}
+
+const ltSpeedName = (t) => (t < 0.35 ? "Chill" : t < 0.7 ? "Groovy" : "Rave");
+const ltSame = (a, b) => a.length === b.length && a.every((c, i) => c.toLowerCase() === b[i]);
+
+function ltStyleName(style) {
+  if (style === "custom") return "Exclusive";
+  if (style === "solid") return "Solid";
+  return style ? style[0].toUpperCase() + style.slice(1) : "Light";
+}
+
+function renderLights() {
+  const p = peak;
+  const box = $("#lights");
+  // Light commands need the Peak (a resting one wakes up for them).
+  box.hidden = $("#peak").hidden || !p || !!p.error || !(p.connected || p.resting);
+  if (box.hidden) return;
+  const s = ltState();
+  ltSeed(s.prof);
+  const kind = peakKind(p);
+  $("#lights-heading").textContent = `${kind} lights`;
+
+  // Lantern row, with an orb in the light it's wearing.
+  const pct = Math.round(s.brightness / 255 * 100);
+  $("#lt-lantern").setAttribute("aria-pressed", String(s.lantern));
+  $("#lt-lantern-sub").textContent = s.lantern ? `On · ${pct}%` : "Off";
+  const colors = s.cycleOn ? ltEdit.colors : [s.color || "#888888"];
+  const orb = $("#lt-orb");
+  orb.style.setProperty("--orb", colors.length > 1 ? `conic-gradient(${[...colors, colors[0]].join(", ")})` : colors[0]);
+  orb.style.setProperty("--glow", `${colors[0]}99`);
+  orb.style.setProperty("--orb-level", String(0.4 + 0.6 * s.brightness / 255));
+  orb.classList.toggle("on", s.lantern);
+
+  $("#lt-more").setAttribute("aria-expanded", String(ltOpen));
+  $("#lt-more-label").textContent = ltOpen ? "Fewer lights" : "Brightness, colors and cycles";
+  $("#lt-body").hidden = !ltOpen;
+  if (!ltOpen) return;
+
+  // LEDs
+  const bright = $("#lt-bright");
+  if (!ltBrightDrag && Number(bright.value) !== s.brightness) bright.value = String(s.brightness);
+  $("#lt-bright-read").textContent = `${pct}%`;
+  $("#lt-stealth").setAttribute("aria-pressed", String(s.stealth));
+  const stop = ltStopIndex(s.timeout);
+  $("#lt-timeout").textContent = ltFormat(LT_STOPS[stop]);
+  $("#lt-timeout-down").disabled = stop <= 0;
+  $("#lt-timeout-up").disabled = stop >= LT_STOPS.length - 1;
+
+  // Profile light and colour cycle, for the current profile.
+  const name = s.prof ? s.prof.name : "";
+  $("#lt-color-title").textContent = name ? `Profile light · ${name}` : "Profile light";
+  $("#lt-cycle-title").textContent = name ? `Color cycle · ${name}` : "Color cycle";
+  ltDrawSwatches(s);
+  $("#lt-cycle-on").setAttribute("aria-pressed", String(s.cycleOn));
+  ltDrawCycle();
+  const tempo = $("#lt-tempo");
+  if (!ltTempoDrag && Number(tempo.value) !== Math.round(ltEdit.tempo * 100)) tempo.value = String(Math.round(ltEdit.tempo * 100));
+  $("#lt-tempo-read").textContent = ltSpeedName(ltEdit.tempo);
+  $("#lt-inhale").setAttribute("aria-pressed", String(ltEdit.inhale));
+  $("#lt-cycle-note").textContent = s.cycleOn
+    ? `The ${kind} runs the animation itself, even when this computer is away.${s.lantern ? "" : " Turn the lantern on above to see it."}`
+    : "Pick a style and colours, then switch it on.";
+
+  // Lantern colours
+  $("#lt-theme").setAttribute("aria-pressed", String(s.theme));
+  $("#lt-music").setAttribute("aria-pressed", String(s.music));
+  $("#lt-visualizer").setAttribute("aria-pressed", String(s.visualizer));
+  $("#lt-ambient-note").textContent = s.visualizer
+    ? "While music plays the lantern dances to its tempo in the album's colours (or your theme's). QuickPuff listens to your desktop's sound to find the beat; nothing is kept."
+    : s.theme || s.music
+      ? "The lantern takes these colours whenever it's on (your heat profiles keep theirs). Switch both off and it gets its own light back."
+      : "Let the lantern glow in your theme's colours, following you when you switch themes, or in the colours of the album you're playing.";
+
+  ltDrawSaved(s, p.savedLights || []);
+}
+
+function ltDrawSwatches(s) {
+  const cur = (s.color || "").toLowerCase();
+  const custom = cur && !LT_SWATCHES.includes(cur) ? cur : "";
+  const key = cur;
+  if (ltKeys.swatches === key) return;  // rebuilding would close an open colour picker
+  ltKeys.swatches = key;
+  const chips = LT_SWATCHES.map((hex) => {
+    const b = document.createElement("button");
+    b.className = `lt-swatch${hex === cur ? " on" : ""}${ltLight(hex) ? " light" : ""}`;
+    b.style.setProperty("--sw", hex);
+    b.dataset.hex = hex;
+    b.setAttribute("aria-label", `Color ${hex}`);
+    b.setAttribute("aria-pressed", String(hex === cur));
+    b.textContent = hex === cur ? "✓" : "";
+    return b;
+  });
+  const own = document.createElement("label");
+  own.className = `lt-custom${custom ? " on" : ""}${custom && ltLight(custom) ? " light" : ""}`;
+  if (custom) own.style.setProperty("--sw", custom);
+  const dot = document.createElement("b");
+  dot.textContent = custom ? "✓" : "+";
+  const input = document.createElement("input");
+  input.type = "color";
+  input.value = custom || cur || "#ffffff";
+  input.setAttribute("aria-label", "Your own color");
+  own.append(dot, input);
+  $("#lt-swatches").replaceChildren(...chips, own);
+}
+
+function ltDrawCycle() {
+  const styles = ltStyles();
+  const key = JSON.stringify([styles.length, ltEdit.style, ltEdit.colors]);
+  if (ltKeys.cycle === key) return;
+  ltKeys.cycle = key;
+  $("#lt-styles").replaceChildren(...styles.map(([v, label]) => {
+    const b = document.createElement("button");
+    b.className = v === ltEdit.style ? "on" : "";
+    b.dataset.style = v;
+    b.setAttribute("aria-pressed", String(v === ltEdit.style));
+    b.textContent = label;
+    return b;
+  }));
+  $("#lt-palettes").replaceChildren(...LT_PALETTES.map((pal, i) => {
+    const on = ltSame(ltEdit.colors, pal.colors);
+    const b = document.createElement("button");
+    b.className = on ? "on" : "";
+    b.dataset.pal = String(i);
+    b.setAttribute("aria-pressed", String(on));
+    b.style.setProperty("--pal", `linear-gradient(90deg, ${pal.colors.join(", ")})`);
+    const label = document.createElement("span");
+    label.textContent = on ? `✓ ${pal.name}` : pal.name;
+    b.append(label);
+    return b;
+  }));
+  $("#lt-dots").replaceChildren(...ltEdit.colors.map((c) => {
+    const dot = document.createElement("i");
+    dot.style.setProperty("--dot", c);
+    return dot;
+  }));
+}
+
+function ltDrawSaved(s, saved) {
+  $("#lt-saved-block").hidden = !saved.length || !s.prof;
+  if (!saved.length || !s.prof) return;
+  $("#lt-saved-note").textContent = `Tap one to put it on ${s.prof.name || "this profile"}.`;
+  const key = JSON.stringify([saved, s.lightId]);
+  if (ltKeys.saved === key) return;
+  ltKeys.saved = key;
+  $("#lt-saved").replaceChildren(...saved.map((x) => {
+    const worn = x.id === s.lightId;
+    const b = document.createElement("button");
+    b.className = worn ? "on" : "";
+    b.dataset.id = x.id;
+    b.setAttribute("aria-pressed", String(worn));
+    const sw = document.createElement("i");
+    if (x.colors.length) {
+      sw.style.setProperty("--pal", x.colors.length > 1 ? `linear-gradient(135deg, ${x.colors.join(", ")})` : x.colors[0]);
+    }
+    const name = document.createElement("b");
+    name.textContent = x.name;
+    const sub = document.createElement("small");
+    sub.textContent = worn ? `✓ On this profile · ${ltStyleName(x.style)}` : ltStyleName(x.style);
+    const text = document.createElement("span");
+    text.append(name, sub);
+    b.append(sw, text);
+    return b;
+  }));
+}
+
+// Actions
+
+function ltApplyColor(hex) {
+  const s = ltState();
+  if (s.i < 0 || !/^#[0-9a-f]{6}$/.test(hex)) return;
+  clearTimeout(ltCycleTimer);  // a steady colour replaces any cycle
+  ltCycleTimer = 0;
+  ltSend({ [`color:${s.i}`]: hex, [`cycle:${s.i}`]: false, [`light:${s.i}`]: "-", lantern: true },
+    "/api/peak/color", { index: s.i, hex });
+}
+
+function ltSendCycle() {
+  const s = ltState();
+  if (s.i < 0 || !ltEdit.colors.length) return;
+  const colors = ltEdit.colors.slice(0, 6);
+  ltSend({ [`cycle:${s.i}`]: true, [`color:${s.i}`]: colors[0], [`light:${s.i}`]: "-", lantern: true },
+    "/api/peak/cycle", { index: s.i, style: ltEdit.style, colors, tempo: ltEdit.tempo, inhale: ltEdit.inhale });
+}
+
+// While the cycle is on, edits go to the Peak once the taps settle.
+function ltCycleEdited() {
+  renderLights();
+  if (!ltState().cycleOn) return;
+  clearTimeout(ltCycleTimer);
+  ltCycleTimer = setTimeout(() => {
+    ltCycleTimer = 0;
+    ltSendCycle();
+  }, 600);
+}
+
+function ltSendBrightness() {
+  clearTimeout(ltBrightTimer);
+  ltBrightTimer = 0;
+  if (ltBrightLive === null) return;
+  const level = ltBrightLive;
+  ltBrightLive = null;
+  // The debounce and the release can both land on the same value.
+  if (level === ltSentBright.level && Date.now() - ltSentBright.at < 1500) {
+    renderLights();
+    return;
+  }
+  ltSentBright = { level, at: Date.now() };
+  ltSend({ brightness: level }, "/api/peak/brightness", { level }).then((ok) => {
+    if (!ok) ltSentBright = { level: -1, at: 0 };
+  });
+}
+
+$("#lt-lantern").addEventListener("click", () => {
+  if (!peak) return;
+  buzz();
+  const on = !ltState().lantern;
+  ltSend({ lantern: on }, "/api/peak/lantern", { on });
+});
+
+$("#lt-more").addEventListener("click", () => {
+  buzz();
+  ltOpen = !ltOpen;
+  try { localStorage.setItem("couch-lights-open", ltOpen ? "1" : "0"); } catch { /* storage off */ }
+  renderLights();
+});
+
+[["#lt-stealth", "stealth", "/api/peak/stealth"], ["#lt-theme", "theme", "/api/peak/theme-light"],
+  ["#lt-music", "music", "/api/peak/music-light"], ["#lt-visualizer", "visualizer", "/api/peak/visualizer"],
+].forEach(([sel, field, path]) => $(sel).addEventListener("click", () => {
+  if (!peak) return;
+  buzz();
+  const on = !ltState()[field];
+  ltSend({ [field]: on }, path, { on });
+}));
+
+const ltBright = $("#lt-bright");
+ltBright.addEventListener("pointerdown", () => { ltBrightDrag = true; });
+ltBright.addEventListener("input", () => {
+  ltBrightLive = Number(ltBright.value);
+  renderLights();
+  clearTimeout(ltBrightTimer);
+  ltBrightTimer = setTimeout(ltSendBrightness, 250);
+});
+ltBright.addEventListener("change", () => {
+  ltBrightDrag = false;
+  ltSendBrightness();
+});
+["pointerup", "pointercancel"].forEach((ev) => ltBright.addEventListener(ev, () => { ltBrightDrag = false; }));
+
+function ltStepTimeout(delta) {
+  if (!peak) return;
+  buzz();
+  const i = Math.max(0, Math.min(LT_STOPS.length - 1, ltStopIndex(ltState().timeout) + delta));
+  ltTimeoutLive = LT_STOPS[i];
+  renderLights();
+  clearTimeout(ltTimeoutTimer);
+  ltTimeoutTimer = setTimeout(() => {
+    const seconds = ltTimeoutLive;
+    ltTimeoutLive = null;
+    ltSend({ timeout: seconds }, "/api/peak/lantern-timeout", { seconds });
+  }, 450);
+}
+$("#lt-timeout-down").addEventListener("click", () => ltStepTimeout(-1));
+$("#lt-timeout-up").addEventListener("click", () => ltStepTimeout(1));
+
+$("#lt-swatches").addEventListener("click", (e) => {
+  const b = e.target.closest(".lt-swatch");
+  if (!b) return;
+  buzz();
+  ltApplyColor(b.dataset.hex);
+});
+$("#lt-swatches").addEventListener("change", (e) => {
+  if (e.target.type === "color") ltApplyColor(e.target.value.toLowerCase());
+});
+
+$("#lt-cycle-on").addEventListener("click", () => {
+  if (!peak) return;
+  buzz();
+  clearTimeout(ltCycleTimer);
+  ltCycleTimer = 0;
+  if (ltState().cycleOn) ltApplyColor(ltEdit.colors[0] || "#ffffff");  // back to a steady light
+  else ltSendCycle();
+});
+$("#lt-styles").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-style]");
+  if (!b) return;
+  buzz();
+  ltEdit.style = b.dataset.style;
+  ltCycleEdited();
+});
+$("#lt-palettes").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-pal]");
+  if (!b) return;
+  buzz();
+  ltEdit.colors = LT_PALETTES[Number(b.dataset.pal)].colors.slice();
+  ltCycleEdited();
+});
+const ltTempo = $("#lt-tempo");
+ltTempo.addEventListener("pointerdown", () => { ltTempoDrag = true; });
+ltTempo.addEventListener("input", () => {
+  ltEdit.tempo = Number(ltTempo.value) / 100;
+  $("#lt-tempo-read").textContent = ltSpeedName(ltEdit.tempo);
+});
+ltTempo.addEventListener("change", () => {
+  ltTempoDrag = false;
+  ltEdit.tempo = Number(ltTempo.value) / 100;
+  ltCycleEdited();
+});
+["pointerup", "pointercancel"].forEach((ev) => ltTempo.addEventListener(ev, () => { ltTempoDrag = false; }));
+$("#lt-inhale").addEventListener("click", () => {
+  buzz();
+  ltEdit.inhale = !ltEdit.inhale;
+  ltCycleEdited();
+});
+
+$("#lt-saved").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-id]");
+  const s = peak && ltState();
+  if (!b || !s || s.i < 0) return;
+  buzz();
+  ltSend({ [`light:${s.i}`]: b.dataset.id, lantern: true }, "/api/peak/light", { index: s.i, id: b.dataset.id });
+});
+
+$("#peak-stop").addEventListener("click", async (e) => {
+  const b = e.currentTarget;
+  buzz();
+  b.disabled = true;
+  try {
+    await api("/api/peak/stop", {});
+    toast(`Stopped the ${peakKind(peak)}`);
+  } catch (err) {
+    toast(err.message, true);
+  }
+  b.disabled = false;
+  schedulePeak(300);
+});
+
+// --- tabs --------------------------------------------------------------------
+
+$$(".tabs button").forEach((b) => b.addEventListener("click", () => {
+  buzz();
+  $$(".tabs button").forEach((x) => x.classList.toggle("active", x === b));
+  $("#tab-remote").hidden = b.dataset.tab !== "remote";
+  $("#tab-games").hidden = b.dataset.tab !== "games";
+  if (b.dataset.tab === "games") loadGames();
+}));
+
+// --- start -------------------------------------------------------------------
+
+function startApp() {
+  $("#login").hidden = true;
+  $("#app").hidden = false;
+  showRoom();
+  refresh();
+  loadApps();
+  pollPeak();
+}
+
+(async () => {
+  try {
+    const me = await api("/api/me");
+    me.authed ? startApp() : showLogin();
+  } catch (e) {
+    showLogin();
+    $("#pin-error").textContent = e.message;
+  }
+})();
