@@ -1,1 +1,1 @@
-PLACEHOLDER_WILL_BE_REPLACED
+use the content from /tmp/app_new.js
