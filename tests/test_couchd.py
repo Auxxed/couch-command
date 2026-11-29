@@ -12,7 +12,9 @@ import http.client
 import http.server
 import json
 import os
+import re
 import socket
+import sqlite3
 import struct
 import sys
 import tempfile
@@ -108,6 +110,57 @@ class Parsing(unittest.TestCase):
         self.assertTrue(couchd.all_games(fresh=True)[0]["art"].endswith("grid/7.png"))
         open(os.path.join(grid, "7p.jpg"), "wb").close()
         self.assertTrue(couchd.all_games(fresh=True)[0]["art"].endswith("grid/7p.jpg"))
+
+    def test_emulator_games_from_omakade(self):
+        root = os.path.join(couchd.HOME, "emu")
+        os.makedirs(root, exist_ok=True)
+        files = {n: os.path.join(root, n) for n in ("mkw.nup", "mps.nsp", "gow2.iso", "gone.nsp",
+                                                     "hidden.iso", "pick.jpg", "scan.jpg")}
+        for n, p in files.items():
+            if n != "gone.nsp":
+                open(p, "wb").close()
+        os.makedirs(os.path.dirname(couchd.OMAKADE_DB), exist_ok=True)
+        con = sqlite3.connect(couchd.OMAKADE_DB)
+        con.executescript("""
+            create table lichii_games (game_id text, name text, path text, cover_path text,
+                                       last_played integer, hidden integer);
+            create table ryujinx_games (game_id text, name text, path text, cover_path text,
+                                        flatpak_app_id text, last_played integer, hidden integer);
+            create table pcsx2_games (game_id text, name text, path text, serial text, cover_path text,
+                                      last_played integer, hidden integer);
+            create table artwork_overrides (source text, runner text, app_id text, cover_path text);
+        """)
+        con.execute("insert into lichii_games values (?,?,?,?,?,0)",
+                    ("path:" + files["mkw.nup"], "Mario Kart World", files["mkw.nup"], files["scan.jpg"], 30))
+        con.execute("insert into ryujinx_games values (?,?,?,?,?,?,0)",
+                    ("01006FE013472000", "Mario Party Superstars", files["mps.nsp"], "", "", 20))
+        con.execute("insert into ryujinx_games values (?,?,?,?,?,?,0)",
+                    ("0100000000000001", "Deleted Game", files["gone.nsp"], "", "", 99))
+        con.execute("insert into pcsx2_games values (?,?,?,?,?,?,0)",
+                    ("SCES-54206", "God of War II", files["gow2.iso"], "SCES-54206", "", 10))
+        con.execute("insert into pcsx2_games values (?,?,?,?,?,?,1)",
+                    ("SLUS-00001", "Hidden Game", files["hidden.iso"], "SLUS-00001", "", 50))
+        con.execute("insert into artwork_overrides values (?,?,?,?)",
+                    ("Ryujinx", "", "01006FE013472000", files["pick.jpg"]))
+        con.commit()
+        con.close()
+        try:
+            games = {g["name"]: g for g in couchd.emulator_games()}
+            self.assertEqual(sorted(games), ["God of War II", "Mario Kart World", "Mario Party Superstars"])
+            self.assertEqual(games["Mario Kart World"]["launch"],
+                             ["omakade", "--play", "Lichii::path:" + files["mkw.nup"]])
+            self.assertEqual(games["Mario Party Superstars"]["launch"],
+                             ["omakade", "--play", "Ryujinx::01006FE013472000"])
+            self.assertEqual(games["God of War II"]["launch"],
+                             ["omakade", "--play", "PCSX2:SCES-54206:path:" + files["gow2.iso"]])
+            self.assertEqual(games["Mario Kart World"]["art"], files["scan.jpg"])
+            self.assertEqual(games["Mario Party Superstars"]["art"], files["pick.jpg"])  # Omakade pick wins
+            self.assertEqual(games["God of War II"]["art"], "")
+            self.assertTrue(all(re.fullmatch(r"emu:\d+", g["id"]) and g["emu"] for g in games.values()))
+            gid = games["God of War II"]["id"]
+            self.assertEqual(couchd.find_game(gid)["name"], "God of War II")
+        finally:
+            os.remove(couchd.OMAKADE_DB)
 
     def test_theme_css(self):
         theme = couchd.THEME

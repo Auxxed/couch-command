@@ -536,6 +536,55 @@ def lutris_games():
     return out
 
 
+OMAKADE_DB = os.path.join(HOME, ".local/share/omakade/library.sqlite3")
+# Emulated games come from Omakade's library: it already scans these emulators, and
+# `omakade --play Source:runner:appId` starts one without opening its own window. The key
+# parts match Omakade's models (Lichii: no runner; Ryujinx: flatpak app id; PCSX2: disc serial,
+# and the app id is the disc path). Each query gives name, runner, app id, file, cover, played.
+EMULATORS = (
+    ("Lichii", "select name, '', game_id, path, cover_path, last_played from lichii_games where hidden = 0"),
+    ("Ryujinx", "select name, flatpak_app_id, game_id, path, cover_path, last_played "
+                "from ryujinx_games where hidden = 0"),
+    ("PCSX2", "select name, coalesce(serial, ''), 'path:' || path, path, cover_path, last_played "
+              "from pcsx2_games where hidden = 0"),
+)
+
+
+def emulator_games():
+    if not os.path.isfile(OMAKADE_DB):
+        return []
+    out = []
+    try:
+        con = sqlite3.connect(f"file:{OMAKADE_DB}?mode=ro", uri=True, timeout=2)
+    except sqlite3.Error:
+        return []
+    try:
+        try:
+            overrides = {(s, r or "", a): c for s, r, a, c in
+                         con.execute("select source, runner, app_id, cover_path from artwork_overrides")}
+        except sqlite3.Error:
+            overrides = {}
+        for source, query in EMULATORS:
+            try:
+                rows = con.execute(query).fetchall()
+            except sqlite3.Error:
+                continue  # an Omakade without this emulator's table
+            for name, runner, app_id, path, cover, played in rows:
+                if not name or not app_id or not path or not os.path.exists(path):
+                    continue  # Omakade keeps rows for games whose files are gone
+                runner = runner or ""
+                key = f"{source}:{runner}:{app_id}"
+                # The cover picked in Omakade first, then the one its scan found.
+                art = next((c for c in (overrides.get((source, runner, app_id)), cover)
+                            if c and os.path.isfile(c)), "")
+                num = int(hashlib.sha1(key.encode()).hexdigest()[:15], 16)
+                out.append({"id": f"emu:{num}", "name": name, "source": source, "emu": True,
+                            "played": int(played or 0), "art": art, "launch": ["omakade", "--play", key]})
+    finally:
+        con.close()
+    return out
+
+
 _games_lock = threading.Lock()
 _games_cache = {"at": 0.0, "games": []}
 
@@ -544,7 +593,7 @@ def all_games(fresh=False):
     with _games_lock:
         if not fresh and time.monotonic() - _games_cache["at"] <= 30:
             return list(_games_cache["games"])
-    games = steam_games() + lutris_games()
+    games = steam_games() + lutris_games() + emulator_games()
     games.sort(key=lambda g: (-g["played"], g["name"].lower()))
     with _games_lock:
         _games_cache.update(at=time.monotonic(), games=games)
@@ -2189,7 +2238,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.json({"ok": True, "peak": peak_card()})
         if path == "/api/games":
             fresh = "fresh" in urllib.parse.urlsplit(self.path).query
-            games = [{k: g[k] for k in ("id", "name", "source")} | {"art": bool(g["art"])} for g in all_games(fresh=fresh)]
+            games = [{k: g[k] for k in ("id", "name", "source")} | {"art": bool(g["art"])}
+                     | ({"emu": True} if g.get("emu") else {}) for g in all_games(fresh=fresh)]
             return self.json({"ok": True, "games": games})
         if path == "/api/bedroom":
             with _cfg_lock:
@@ -2207,7 +2257,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.json({"ok": True, "apps": json.loads(tv("apps"))})
             except (RuntimeError, ValueError) as e:
                 return self.json({"ok": False, "apps": [], "error": str(e)})
-        m = re.fullmatch(r"/api/art/((?:steam|lutris):\d+)", path)
+        m = re.fullmatch(r"/api/art/((?:steam|lutris|emu):\d+)", path)
         if m:
             g = find_game(m.group(1))
             if not g or not g["art"]:

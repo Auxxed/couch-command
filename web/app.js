@@ -796,7 +796,8 @@ async function loadGames(fresh = false) {
 
 function drawGames() {
   const q = $("#search").value.trim().toLowerCase();
-  const list = games.filter((g) => (gameFilter === "all" || g.source === gameFilter)
+  const list = games.filter((g) => (gameFilter === "all" || g.source === gameFilter
+      || (gameFilter === "Emulators" && g.emu))
     && (!q || g.name.toLowerCase().includes(q)));
   const box = $("#games");
   if (!list.length) {
