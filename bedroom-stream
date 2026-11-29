@@ -33,13 +33,26 @@ IDLE_GIVE_BACK=900   # seconds without a stream before the watcher lets the PC i
 IDLE_TEARDOWN=2700   # seconds without a stream before cleaning up a forgotten BEDROOM screen
 mkdir -p "$STATE"
 
+right_edge() {   # logical right edge of the active desk monitors, so Desktop sits flush next to them
+  hyprctl monitors -j | jq -r --arg o "$OUT" '
+    [.[] | select(.name != $o and .width > 0) |
+      .x + (((if (.transform % 2) == 1 then .height else .width end) / .scale) | round)]
+    | max // 0
+  '
+}
+
 screen() {
+  local mode="${1:-desktop}" pos="8000x0"
+  if [ "$mode" != "game" ]; then
+    pos="$(right_edge)x0"
+  fi
+  echo "$pos" > "$STATE/pos"
   # Only when missing: setting up an existing screen again makes Wayland announce it anew,
   # and a stream starting just then doesn't find it and captures a desk monitor instead.
   if ! hyprctl monitors all -j | jq -e --arg o "$OUT" 'any(.[]; .name == $o)' >/dev/null; then
     hyprctl output create headless "$OUT" >/dev/null
-    # 1080p at scale 1, far from the desk monitors (also in monitors.lua, for reloads).
-    hyprctl eval "hl.monitor({ output = '$OUT', mode = '1920x1080@60', position = '8000x0', scale = 1 })" >/dev/null
+    # 1080p at scale 1: flush right of the desk for Desktop, far right with a gap for Steam.
+    hyprctl eval "hl.monitor({ output = '$OUT', mode = '1920x1080@60', position = '$pos', scale = 1 })" >/dev/null
     sleep 1
   fi
   take_idle
@@ -86,6 +99,7 @@ unscreen() {
     done
   fi
   hyprctl output remove "$OUT" >/dev/null
+  rm -f "$STATE/pos"
   # Focus (and the mouse pointer) back on the biggest desk monitor.
   give_back_idle
   release_mouse
@@ -214,7 +228,7 @@ follow_steam() {
 }
 
 start() {
-  screen
+  screen game
   take_idle
   touch "$STATE/session"
   hold_mouse
@@ -298,7 +312,7 @@ watch() {
 }
 
 case "${1:-}" in
-  screen) screen ;;
+  screen) screen "${2:-}" ;;
   unscreen) unscreen ;;
   start) start ;;
   stop) stop ;;

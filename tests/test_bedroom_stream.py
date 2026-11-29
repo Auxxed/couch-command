@@ -144,6 +144,40 @@ esac
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(os.path.exists(self.path("dispatches")))
 
+    def test_screen_positions_desktop_flush_and_game_apart(self):
+        fake = self.path("bin", "hyprctl")
+        with open(fake, "w") as f:
+            f.write("""#!/bin/bash
+case "$1" in
+  monitors)
+    if [ "$2" = "all" ]; then
+      echo '[{"name":"DP-2","width":1920,"height":1080,"x":0,"scale":1.25,"transform":0},{"name":"DP-3","width":2560,"height":1440,"x":1536,"scale":1.25,"transform":0}]'
+    else
+      echo '[{"name":"DP-2","width":1920,"height":1080,"x":0,"scale":1.25,"transform":0},{"name":"DP-3","width":2560,"height":1440,"x":1536,"scale":1.25,"transform":0}]'
+    fi ;;
+  eval) echo "$2" >> "$T/evals" ;;
+esac
+""")
+        os.chmod(fake, 0o755)
+        code = (
+            'OUT=BEDROOM\nSTATE="$T/state"\n'
+            'take_idle() { :; }\nsleep() { :; }\n'
+            f'eval "$(sed -n \'/^right_edge() {{/,/^hold_mouse() {{/p\' {SCRIPT!r} | sed \'$d\')"\n'
+            'screen\n'
+            'cp "$STATE/pos" "$T/pos_desktop"\n'
+            'screen game\n'
+            'cp "$STATE/pos" "$T/pos_game"\n'
+        )
+        env = {**os.environ, "T": self.tmp, "PATH": self.path("bin") + ":" + os.environ["PATH"]}
+        r = subprocess.run(["bash", "-c", code], env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(self.path("pos_desktop")) as f:
+            self.assertEqual(f.read().strip(), "3584x0")
+        with open(self.path("pos_game")) as f:
+            self.assertEqual(f.read().strip(), "8000x0")
+        self.assertIn("position = '3584x0'", self.evals()[0])
+        self.assertIn("position = '8000x0'", self.evals()[1])
+
 
 if __name__ == "__main__":
     unittest.main()
