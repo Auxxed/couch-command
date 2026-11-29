@@ -42,6 +42,7 @@ screen() {
     hyprctl eval "hl.monitor({ output = '$OUT', mode = '1920x1080@60', position = '8000x0', scale = 1 })" >/dev/null
     sleep 1
   fi
+  take_idle
 }
 
 # Focus without the pointer while a stream is set up. Re-applied by the watcher, so a
@@ -86,6 +87,7 @@ unscreen() {
   fi
   hyprctl output remove "$OUT" >/dev/null
   # Focus (and the mouse pointer) back on the biggest desk monitor.
+  give_back_idle
   release_mouse
   [ -n "$desk" ] && hyprctl dispatch "hl.dsp.focus({ monitor = '$desk' })" >/dev/null
   return 0
@@ -100,6 +102,7 @@ finish() {
   done
   sleep 3
   [ -f "$STATE/session" ] && return 0
+  busy && return 0
   unscreen
 }
 

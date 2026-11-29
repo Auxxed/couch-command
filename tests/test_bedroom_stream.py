@@ -116,6 +116,8 @@ class MouseHold(unittest.TestCase):
         for fn in ("unscreen() {", "stop() {", "watch() {"):
             body = text.split(fn, 1)[1].split("\n}\n", 1)[0]
             self.assertIn("release_mouse", body, fn)
+        finish = text.split("finish() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("busy && return 0", finish)
         start = text.split("start() {", 1)[1].split("\n}\n", 1)[0]
         self.assertLess(start.index("hold_mouse"), start.index("hl.dsp.focus"))
 

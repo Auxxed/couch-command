@@ -267,8 +267,9 @@ function renderGameNight() {
   $("#btn-desk").disabled = running;
   $("#btn-desk-off").disabled = running;
   $("#btn-party").disabled = running;
+  const hasCable = !bedOn && !!(src.tvCable || cable);
   $("#btn-party").hidden = bedOn;
-  $("#tg-couch").hidden = bedOn;
+  $("#tg-couch").hidden = !hasCable;
   $("#gn-end-row").hidden = !canEnd || running;
   $("#btn-desk").textContent = bedOn ? "End stream" : "Back to desk";
   if (running) {

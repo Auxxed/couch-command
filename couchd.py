@@ -67,6 +67,7 @@ LUTRIS = os.path.join(HOME, ".local/share/lutris")
 # (HDMI-A-1 -> HDMI-A-2). Hyprland accepts "desc:" wherever it takes a monitor.
 TV_DESC = "LG Electronics LG TV SSCR2"
 TV_OUTPUT = f"desc:{TV_DESC}"
+STREAM_OUTPUT = "BEDROOM"
 AUDIO_CARD = "alsa_card.pci-0000_01_00.1"
 AUDIO = {
     "tv": ("output:hdmi-stereo", "alsa_output.pci-0000_01_00.1.hdmi-stereo"),
@@ -226,6 +227,21 @@ def wait_for(check, seconds, step=0.5):
 
 def tv_display_on():
     ok, out = run(["hyprctl", "monitors", "-j"])
+    if not ok:
+        return False
+    try:
+        return any(m.get("description", "").startswith(TV_DESC) for m in json.loads(out))
+    except ValueError:
+        return False
+
+
+def tv_cable_connected(status=None):
+    """True if the TV is physically wired over HDMI (even while disabled in Hyprland)."""
+    if isinstance(status, dict):
+        disp = status.get("display")
+        if isinstance(disp, dict) and isinstance(disp.get("connected"), bool):
+            return disp["connected"]
+    ok, out = run(["hyprctl", "monitors", "all", "-j"])
     if not ok:
         return False
     try:
@@ -630,24 +646,34 @@ def clients():
         return []
 
 
-def tv_monitor_id():
+def monitor_id(output=None):
     ok, out = run(["hyprctl", "monitors", "-j"])
     try:
-        return next((m["id"] for m in json.loads(out) if m.get("description", "").startswith(TV_DESC)), None) if ok else None
+        mons = json.loads(out) if ok else []
     except ValueError:
         return None
+    if output is None:
+        return next((m["id"] for m in mons if m.get("description", "").startswith(TV_DESC)), None)
+    return next((m["id"] for m in mons if m.get("name") == output), None)
 
 
-def place_on_tv(before, seconds=90):
+def tv_monitor_id():
+    return monitor_id()
+
+
+def place_on_tv(before, seconds=90, output=None):
     """Steam opens Big Picture (and some games) where its own window last was, not
-    on the focused TV. Watch for the first new window and move it to the TV."""
+    on the focused TV. Watch for the first new window and move it to the TV (or to
+    the virtual stream screen when output is given)."""
+    target_output = output or TV_OUTPUT
+
     def work():
         end = time.monotonic() + seconds
         while time.monotonic() < end:
             time.sleep(0.5)
-            tv_id = tv_monitor_id()
-            if tv_id is None:
-                return  # the PC left the TV meanwhile
+            target_id = tv_monitor_id() if output is None else monitor_id(output)
+            if target_id is None:
+                return  # the TV or stream screen went away meanwhile
             for c in clients():
                 addr = c.get("address", "")
                 if addr in before or not c.get("mapped", True):
@@ -655,9 +681,12 @@ def place_on_tv(before, seconds=90):
                 if c.get("class") == "steam" and c.get("title") != "Steam Big Picture Mode":
                     before.add(addr)  # Steam's own dialogs and the library window
                     continue
-                if c.get("monitor") != tv_id:
+                if c.get("monitor") != target_id:
                     run(["hyprctl", "dispatch",
-                         f"hl.dsp.window.move({{ monitor = '{TV_OUTPUT}', window = 'address:{addr}' }})"])
+                         f"hl.dsp.window.move({{ monitor = '{target_output}', window = 'address:{addr}' }})"])
+                if output is not None:
+                    run(["hyprctl", "dispatch",
+                         f"hl.dsp.window.fullscreen({{ mode = 'fullscreen', action = 'set', window = 'address:{addr}' }})"])
                 return
     threading.Thread(target=work, daemon=True).start()
 
@@ -1071,6 +1100,7 @@ def bedroom_stream_night(cfg, game, app=None):
 
 # --- Party Night: Last Call (~/Work/Ai Games/last-call) ------------------------------------------
 PARTY_URL = "http://localhost:8790/tv?autostart=1"
+PARTY_APP = "Desktop"
 PARTY_PROFILE = os.path.expanduser("~/.cache/last-call-tv")  # own browser profile, so its flags apply
 # Brave first (the user's pick), any Chromium-family browser after that.
 PARTY_BROWSERS = ["brave-origin", "brave", "brave-browser", "chromium"]
@@ -1090,25 +1120,51 @@ def party_night(cfg):
     def scene(step):
         step("Opening the bar")
         run(["systemctl", "--user", "start", "last-call"])
-        step("Waking the TV")
         status = tv_status()
-        if not status.get("online") or status.get("power") != "Active":
-            tv("on")
-            if not wait_for(lambda: tv_status().get("online"), 25, 1):
-                raise RuntimeError("the TV did not wake up")
-        step("Turning on the TV display")
-        set_tv_display(True)
-        step("Switching the TV to the PC")
-        switch_input(cfg["pc_input"])
-        step("Moving sound to the TV")
-        set_audio("tv")
-        on_pc(cfg)
-        focus_tv()
+        use_stream = cfg.get("game_night", "stream") == "stream" or not tv_cable_connected(status)
+        if use_stream:
+            if streaming():
+                prev_room = stream_room(is_streaming=True) or "living"
+                step("Moving stream from bedroom" if prev_room == "bedroom" else "Switching stream")
+                end_stream(cfg, room=prev_room)
+                wait_for(lambda: not streaming(), 10, 0.5)
+            step("Waking the TV")
+            if not status.get("online") or status.get("power") != "Active":
+                tv("on")
+                if not wait_for(lambda: tv_status().get("online"), 25, 1):
+                    raise RuntimeError("the TV did not wake up")
+            step("Switching the TV to the Streamer")
+            switch_input(cfg["streamer_input"])
+            step("Starting the stream")
+            start_moonlight(PARTY_APP)
+            if not wait_for(streaming, 30, 1):
+                raise RuntimeError("the stream didn't start; is Moonlight on the Streamer paired with Sunshine?")
+            set_stream_room("living")
+            if not wait_for(lambda: monitor_id(STREAM_OUTPUT) is not None, 10, 0.5):
+                raise RuntimeError(f"the {STREAM_OUTPUT} stream screen did not appear")
+            if cfg.get("stream_picture") and cfg.get("movie_picture"):
+                step("Game picture on the TV")
+                game_picture(cfg)
+        else:
+            step("Waking the TV")
+            if not status.get("online") or status.get("power") != "Active":
+                tv("on")
+                if not wait_for(lambda: tv_status().get("online"), 25, 1):
+                    raise RuntimeError("the TV did not wake up")
+            step("Turning on the TV display")
+            set_tv_display(True)
+            step("Switching the TV to the PC")
+            switch_input(cfg["pc_input"])
+            step("Moving sound to the TV")
+            set_audio("tv")
+            on_pc(cfg)
+            focus_tv()
         if not wait_for(lambda: run(["curl", "-sf", "-o", "/dev/null", PARTY_URL], timeout=3)[0], 15, 0.5):
             raise RuntimeError("the Last Call server did not start")
         step("Seating Mort")
         close_party()
-        place_on_tv({c.get("address", "") for c in clients()})
+        place_on_tv({c.get("address", "") for c in clients()},
+                    output=STREAM_OUTPUT if use_stream else None)
         browser = next((b for b in PARTY_BROWSERS if shutil.which(b)), None)
         if not browser:
             raise RuntimeError("no Brave or Chromium installed")
@@ -1128,6 +1184,7 @@ def back_to_desk(cfg, tv_off, room="living"):
                 step("Turning the bedroom TV off")
                 bedroom_power(cfg, "off")
             return
+        close_party()
         if streaming():
             step("Ending the stream")
             end_stream(cfg)
@@ -1142,7 +1199,6 @@ def back_to_desk(cfg, tv_off, room="living"):
             step("Turning off the TV display")
             set_tv_display(False)
         close_big_picture()
-        close_party()
         if tv_off:
             step("Turning the TV off")
             tv("off")
@@ -2893,9 +2949,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with _cfg_lock:
             cfg = load_config()
         tv = tv_status()
+        tv_on = tv_display_on()
         is_streaming = streaming()
-        return {"ok": True, "tv": tv, "tvDisplay": tv_display_on(), "audio": audio_target(),
-                "stream": is_streaming, "streamRoom": stream_room(is_streaming),
+        return {"ok": True, "tv": tv, "tvDisplay": tv_on, "tvCable": tv_on or tv_cable_connected(tv),
+                "audio": audio_target(), "stream": is_streaming, "streamRoom": stream_room(is_streaming),
                 "streamApps": sunshine_apps(), "gameNight": cfg.get("game_night", "stream"),
                 "inputs": {"pc": cfg["pc_input"], "streamer": cfg["streamer_input"], "ps5": ps5_input(cfg, tv)},
                 "job": JOB.snapshot()}

@@ -1614,6 +1614,114 @@ exit 0
             couchd.bedroom_stream_night = saved
         self.assertEqual(picked, [("bedroom", "Desktop")])
 
+    def test_tv_cable_connected_and_state_flag(self):
+        cookie = self.login()
+        saved = couchd.tv_status, couchd.tv_display_on
+        try:
+            couchd.tv_display_on = lambda: False
+            couchd.tv_status = lambda: {"online": False, "display": {"connected": False}}
+            self.assertFalse(self.request("GET", "/api/state", cookie=cookie)[1]["tvCable"])
+            couchd.tv_status = lambda: {"online": False, "display": {"connected": True}}
+            self.assertTrue(self.request("GET", "/api/state", cookie=cookie)[1]["tvCable"])
+            # Display active overrides even if status omits display metadata.
+            couchd.tv_display_on = lambda: True
+            couchd.tv_status = lambda: {"online": False}
+            self.assertTrue(self.request("GET", "/api/state", cookie=cookie)[1]["tvCable"])
+        finally:
+            couchd.tv_status, couchd.tv_display_on = saved
+
+    def test_party_night_streams_cable_free(self):
+        steps, inputs, placed, ran = [], [], [], []
+        hdmi_calls = []
+        saved = (couchd.run, couchd.switch_input, couchd.start_moonlight, couchd.monitor_id,
+                 couchd.clients, couchd.place_on_tv, couchd.close_party, couchd.set_tv_display,
+                 couchd.set_audio, couchd.tv_status, couchd.shutil.which, couchd.time.sleep)
+        self.screens.clear()
+
+        def fake_run(cmd, timeout=15):
+            ran.append(cmd)
+            return True, ""
+
+        def fake_moonlight(app, **kw):
+            ran.append(["moonlight", app])
+            self.screens.append("BEDROOM")
+
+        couchd.run = fake_run
+        couchd.switch_input = inputs.append
+        couchd.start_moonlight = fake_moonlight
+        couchd.monitor_id = lambda out=None: 9 if out == couchd.STREAM_OUTPUT else None
+        couchd.clients = lambda: [{"address": "0x1"}]
+        couchd.place_on_tv = lambda before, seconds=90, output=None: placed.append((before, output))
+        couchd.close_party = lambda: ran.append(["close_party"])
+        couchd.set_tv_display = lambda on: hdmi_calls.append(("display", on))
+        couchd.set_audio = lambda to: hdmi_calls.append(("audio", to))
+        couchd.tv_status = lambda: {"online": True, "power": "Active", "input": "HDMI_1",
+                                    "display": {"connected": False}}
+        couchd.shutil.which = lambda b: "/usr/bin/brave" if b == "brave" else None
+        couchd.time.sleep = lambda _: None
+        try:
+            couchd.party_night({**couchd.DEFAULTS, "stream_picture": ""})(steps.append)
+        finally:
+            (couchd.run, couchd.switch_input, couchd.start_moonlight, couchd.monitor_id,
+             couchd.clients, couchd.place_on_tv, couchd.close_party, couchd.set_tv_display,
+             couchd.set_audio, couchd.tv_status, couchd.shutil.which, couchd.time.sleep) = saved
+        self.assertEqual(inputs, ["HDMI_1"])
+        self.assertIn(["systemctl", "--user", "start", "last-call"], ran)
+        self.assertIn(["moonlight", couchd.PARTY_APP], ran)
+        self.assertEqual(hdmi_calls, [])
+        self.assertEqual(placed, [({"0x1"}, couchd.STREAM_OUTPUT)])
+        self.assertEqual(len(self.launched), 1)
+        self.assertIn(f"--app={couchd.PARTY_URL}", self.launched[0])
+
+    def test_party_night_uses_hdmi_only_when_configured_and_cabled(self):
+        steps, inputs, placed, hdmi_calls, moonlight_calls = [], [], [], [], []
+        saved = (couchd.run, couchd.switch_input, couchd.start_moonlight, couchd.clients,
+                 couchd.place_on_tv, couchd.close_party, couchd.set_tv_display, couchd.set_audio,
+                 couchd.on_pc, couchd.focus_tv, couchd.tv_status, couchd.shutil.which, couchd.time.sleep)
+        couchd.run = lambda cmd, timeout=15: (True, "")
+        couchd.switch_input = inputs.append
+        couchd.start_moonlight = lambda app, **kw: moonlight_calls.append(app)
+        couchd.clients = lambda: [{"address": "0x2"}]
+        couchd.place_on_tv = lambda before, seconds=90, output=None: placed.append((before, output))
+        couchd.close_party = lambda: None
+        couchd.set_tv_display = lambda on: hdmi_calls.append(("display", on))
+        couchd.set_audio = lambda to: hdmi_calls.append(("audio", to))
+        couchd.on_pc = lambda cfg: hdmi_calls.append(("on_pc",))
+        couchd.focus_tv = lambda: hdmi_calls.append(("focus_tv",))
+        couchd.tv_status = lambda: {"online": True, "power": "Active", "input": "HDMI_2",
+                                    "display": {"connected": True}}
+        couchd.shutil.which = lambda b: "/usr/bin/brave" if b == "brave" else None
+        couchd.time.sleep = lambda _: None
+        try:
+            couchd.party_night({**couchd.DEFAULTS, "game_night": "hdmi"})(steps.append)
+        finally:
+            (couchd.run, couchd.switch_input, couchd.start_moonlight, couchd.clients,
+             couchd.place_on_tv, couchd.close_party, couchd.set_tv_display, couchd.set_audio,
+             couchd.on_pc, couchd.focus_tv, couchd.tv_status, couchd.shutil.which, couchd.time.sleep) = saved
+        self.assertEqual(moonlight_calls, [])
+        self.assertEqual(inputs, ["HDMI_2"])
+        self.assertIn(("display", True), hdmi_calls)
+        self.assertIn(("audio", "tv"), hdmi_calls)
+        self.assertEqual(placed, [({"0x2"}, None)])
+
+    def test_back_to_desk_closes_party_before_ending_stream(self):
+        order = []
+        self.screens.append("BEDROOM")
+        saved = (couchd.close_party, couchd.end_stream, couchd.off_pc, couchd.tv_display_on,
+                 couchd.audio_target, couchd.set_tv_display, couchd.close_big_picture, couchd.switch_input)
+        couchd.close_party = lambda: order.append("close_party")
+        couchd.end_stream = lambda cfg, room=None: order.append("end_stream")
+        couchd.off_pc = couchd.close_big_picture = lambda: None
+        couchd.tv_display_on = lambda: False
+        couchd.audio_target = lambda: ""
+        couchd.set_tv_display = couchd.switch_input = lambda *a: None
+        try:
+            couchd.back_to_desk({**couchd.DEFAULTS}, False)(lambda s: None)
+        finally:
+            (couchd.close_party, couchd.end_stream, couchd.off_pc, couchd.tv_display_on,
+             couchd.audio_target, couchd.set_tv_display, couchd.close_big_picture, couchd.switch_input) = saved
+        self.assertEqual(order, ["close_party", "end_stream"])
+
 
 class Bedroom(WebCase):
     @classmethod
