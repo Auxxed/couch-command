@@ -15,8 +15,8 @@ A phone remote for the living room and the bedroom, served from the PC on the ho
   handoff and an **End & TV off** option.
 - **Peak:** a Puffco Peak card under the Streamer apps, when QuickPuff runs on the PC (see below).
 - **PC tab:** a touchpad and keyboard for the PC (see below).
-- **Agents tab:** turns Claude Code Remote Control on the PC on and off, so the Claude app on the
-  phone can start sessions that run on the PC, plus usage meters (see below).
+- **Agents tab:** turns Claude Code Remote Control and Gemini / Antigravity Remote Control on the
+  PC on and off, so your phone can start sessions that run on the PC, plus usage meters (see below).
 - **Goodnight:** the moon at the top opens a sheet that turns off, in one tap, whatever is ticked:
   the living-room TV (ending Game Night and sending the sound back to the desk), the bedroom TV
   (ending a bedroom stream), the Peak (stops heating, lantern off) and the desk lights
@@ -63,7 +63,7 @@ A touchpad and keyboard for the PC, for the moments a game launcher or a login w
 
 - Drag to move; tap to click; tap, then touch again and hold to drag. Two fingers scroll, or tap for
   a right-click. The Left and Right buttons under the pad press and release like real ones.
-- Esc, Tab, Super, Backspace, Enter and the arrows, plus a box that types text on the PC
+- Esc, Tab, Super, Backspace and Enter, plus a box that types text on the PC
   (US layout; characters it can't type are skipped and counted).
 - While the TV shows the PC (Game Night or the HDMI cable), opening the tab moves the pointer to
   the middle of that screen, and leaving the tab puts it back on the desk where it was.
@@ -79,6 +79,11 @@ A touchpad and keyboard for the PC, for the moments a game launcher or a login w
   second); the link to open it comes from Claude's own `~/.claude/projects/<folder>/bridge-pointer.json`,
   and only while that names the running server. It stays on until turned off, and needs the PC awake.
   The sessions are only reachable from the Claude account signed in on the PC.
+- **Gemini on your phone** runs `agy remote-control start --session` (the `antigravity-cli-daemon`
+  user unit), so [antigravity.google.com](https://antigravity.google.com) on your phone can start
+  sessions that run on the PC under its Antigravity instance name (read from
+  `~/.gemini/config/config.json`, or overridden via `gemini_name`). Turning it off runs
+  `agy remote-control stop`. Needs the PC awake and the same Google account signed in.
 - **Usage** shows the limits Omarchy's Agents bar widget writes to
   `~/.local/state/omarchy/agents/usage/`, for agents that are signed in and have limits. An agent
   that only repeats limits another one shows (Grok Bot, which shares Grok's pool) is left out.
@@ -208,6 +213,8 @@ In `~/.local/state/couch-command/config.json`:
 - `claude_dir`: where Claude Remote Control runs (`~/Work`).
 - `claude_mode`: its permission mode for new sessions (`auto`; also `default`, `acceptEdits`,
   `plan`, `dontAsk`, `bypassPermissions`).
+- `gemini_name`: optional instance name for Gemini / Antigravity Remote Control (empty keeps
+  `agy`'s saved or generated hostname).
 
 The display flag and audio profiles match `~/.local/bin/video-toggle-tv` and `audio-toggle-tv`.
 

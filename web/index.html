@@ -82,12 +82,22 @@
         </div>
 
         <div class="keys">
-          <button data-key="back" aria-label="Back"><svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3"/></svg></button>
-          <button data-key="home" aria-label="Home"><svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v9h-5v-6H9v6H4z"/></svg></button>
-          <button data-key="playpause" aria-label="Play or pause"><svg viewBox="0 0 24 24"><path d="M6 5v14l8-7zM16 5v14M20 5v14"/></svg></button>
-          <button id="btn-type" aria-label="Type on the TV" aria-expanded="false"><svg viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg></button>
-          <button data-key="settings" aria-label="Settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/></svg></button>
-          <button id="btn-input" aria-label="TV input" aria-haspopup="dialog"><svg viewBox="0 0 24 24"><path d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4M3 12h11M10 8l4 4-4 4"/></svg></button>
+          <button data-key="back" aria-label="Back">
+            <svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3"/></svg>
+            <span>Back</span>
+          </button>
+          <button data-key="home" aria-label="Home">
+            <svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v9h-5v-6H9v6H4z"/></svg>
+            <span>Home</span>
+          </button>
+          <button data-key="playpause" aria-label="Play or pause">
+            <svg viewBox="0 0 24 24"><path d="M6 5v14l8-7zM16 5v14M20 5v14"/></svg>
+            <span>Play</span>
+          </button>
+          <button id="btn-type" aria-label="Type on the TV" aria-expanded="false">
+            <svg viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg>
+            <span>Type</span>
+          </button>
         </div>
 
         <form class="type" id="type-form" autocomplete="off" hidden>
@@ -113,8 +123,6 @@
           <h3 id="apps-title">Streamer apps</h3>
           <div class="apps-actions">
             <button class="chip" id="btn-tv-controls" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></svg>TV</button>
-            <!-- Rings the Streamer's remote, like the button on the back of the Streamer -->
-            <button class="chip" id="btn-findremote"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9M10.3 21a1.9 1.9 0 0 0 3.4 0"/></svg>Find</button>
           </div>
         </div>
         <div class="apps" id="apps"></div>
@@ -206,10 +214,6 @@
             </div>
           </div>
         </section>
-
-        <div class="foot-actions">
-          <button class="link" id="btn-logout">Sign out</button>
-        </div>
       </section>
 
       <!-- Games -->
@@ -230,15 +234,17 @@
         <div class="games" id="games"></div>
       </section>
 
-      <!-- PC: touchpad and keyboard for the PC (on the TV when Game Night is on) -->
+      <!-- PC: unified trackpad card and minimal keys -->
       <section class="tab pc-tab" id="tab-pc" hidden>
         <p class="pc-where" id="pc-where">Pointer on the desk</p>
-        <div class="touchpad" id="touchpad" aria-label="Touchpad">
-          <span class="tp-hint">Drag to move · tap to click · tap twice and hold to drag<br>Two fingers: scroll, or tap to right-click</span>
-        </div>
-        <div class="tp-buttons">
-          <button data-pcbtn="left">Left</button>
-          <button data-pcbtn="right">Right</button>
+        <div class="trackpad-card">
+          <div class="touchpad" id="touchpad" aria-label="Touchpad">
+            <span class="tp-hint">Drag · tap to click · double-tap &amp; hold to drag<br>Two fingers scroll or right-click</span>
+          </div>
+          <div class="tp-buttons">
+            <button data-pcbtn="left">Left click</button>
+            <button data-pcbtn="right">Right click</button>
+          </div>
         </div>
         <div class="tp-keys" id="tp-keys">
           <button data-pckey="esc">Esc</button>
@@ -246,10 +252,6 @@
           <button data-pckey="super">Super</button>
           <button data-pckey="backspace" aria-label="Backspace">⌫</button>
           <button data-pckey="enter">Enter</button>
-          <button data-pckey="left" aria-label="Left arrow">←</button>
-          <button data-pckey="up" aria-label="Up arrow">↑</button>
-          <button data-pckey="down" aria-label="Down arrow">↓</button>
-          <button data-pckey="right" aria-label="Right arrow">→</button>
         </div>
         <form class="type" id="pc-type-form" autocomplete="off">
           <input id="pc-type-text" type="text" placeholder="Type on the PC…" maxlength="500" enterkeyhint="send"
@@ -258,18 +260,45 @@
         </form>
       </section>
 
-      <!-- Agents: Claude Code Remote Control on the PC, and usage from the Agents bar plugin -->
+      <!-- Agents: Claude & Gemini Remote Control on the PC, and usage from the Agents bar plugin -->
       <section class="tab" id="tab-agents" hidden>
-        <h3>Claude</h3>
-        <div class="agent-remote">
-          <button class="toggle" id="claude-toggle" aria-pressed="false">
-            <span><b>Claude on your phone</b><small id="claude-sub">Off</small></span><i></i>
-          </button>
-          <a class="primary claude-open" id="claude-open" target="_blank" rel="noopener" hidden>Open in the Claude app</a>
-          <p class="muted agent-note" id="claude-note">Runs Claude Code on the PC so the Claude app can start sessions there. Needs the PC awake.</p>
+        <h3 class="first-h">Remote control</h3>
+        <div class="agent-card">
+          <div class="agent-row" id="claude-row">
+            <button class="toggle agent-toggle" id="claude-toggle" aria-pressed="false">
+              <span class="agent-lead">
+                <span class="agent-dot" id="claude-dot" aria-hidden="true"></span>
+                <span><b>Claude</b><small id="claude-sub">Off</small></span>
+              </span>
+              <i></i>
+            </button>
+            <a class="agent-open" id="claude-open" target="_blank" rel="noopener" hidden>
+              <span>Open in Claude</span>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17L17 7M9 7h8v8"/></svg>
+            </a>
+          </div>
+          <div class="agent-row" id="gemini-row">
+            <button class="toggle agent-toggle" id="gemini-toggle" aria-pressed="false">
+              <span class="agent-lead">
+                <span class="agent-dot" id="gemini-dot" aria-hidden="true"></span>
+                <span><b>Gemini</b><small id="gemini-sub">Off</small></span>
+              </span>
+              <i></i>
+            </button>
+            <a class="agent-open" id="gemini-open" target="_blank" rel="noopener" hidden>
+              <span>Open in Antigravity</span>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17L17 7M9 7h8v8"/></svg>
+            </a>
+          </div>
         </div>
+        <p class="muted agent-note" id="agent-note">Sessions run on your PC while it's awake.</p>
+
         <h3>Usage</h3>
         <div class="usage-list" id="agent-usage"><p class="muted">Loading…</p></div>
+
+        <div class="foot-actions">
+          <button class="link" id="btn-logout">Sign out</button>
+        </div>
       </section>
     </main>
 
@@ -321,7 +350,21 @@
   <!-- TV quick controls sheet (living room LG TV) -->
   <div class="sheet-backdrop" id="tv-sheet" hidden>
     <div class="sheet tv-sheet" role="dialog" aria-modal="true" aria-labelledby="tv-sheet-title">
-      <h2 id="tv-sheet-title">TV controls</h2>
+      <h2 id="tv-sheet-title">TV &amp; remote</h2>
+      <div class="tv-quick">
+        <button class="ghost" id="btn-input" aria-haspopup="dialog">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4M3 12h11M10 8l4 4-4 4"/></svg>
+          <span>Inputs</span>
+        </button>
+        <button class="ghost" id="btn-findremote">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9M10.3 21a1.9 1.9 0 0 0 3.4 0"/></svg>
+          <span>Find remote</span>
+        </button>
+        <button class="ghost" data-key="settings">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/></svg>
+          <span>Settings</span>
+        </button>
+      </div>
       <div class="lt-slider">
         <label for="tv-vol">Volume</label><span id="tv-vol-read">—</span>
         <input type="range" id="tv-vol" min="0" max="100" step="1" value="0">

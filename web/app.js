@@ -605,6 +605,7 @@ function renderInputList() {
 
 function openInputs() {
   buzz();
+  closeTvControls();
   renderInputList();
   $("#input-sheet").hidden = false;
   refresh();
@@ -1629,7 +1630,10 @@ $$(".tabs button").forEach((b) => b.addEventListener("click", () => {
   if (tab === "games") loadGames();
   if (tab === "agents") loadAgents();
   if (tab === "pc" && was !== "pc") pointerHere(true);
-  if (was === "pc" && tab !== "pc") pointerHere(false);
+  if (was === "pc" && tab !== "pc") {
+    resetTouchpad();
+    pointerHere(false);
+  }
 }));
 
 // --- PC touchpad -------------------------------------------------------------
@@ -1692,8 +1696,19 @@ async function pointerHere(on) {
   }
 }
 
+function resetTouchpad() {
+  fingers.clear();
+  dragging = false;
+  lastTap = 0;
+  pad.classList.remove("touching");
+  $$(".tp-buttons button.down").forEach((b) => b.classList.remove("down"));
+}
+
 document.addEventListener("visibilitychange", () => {
-  if (tab === "pc") pointerHere(!document.hidden);
+  if (tab === "pc") {
+    if (document.hidden) resetTouchpad();
+    pointerHere(!document.hidden);
+  }
 });
 
 const pad = $("#touchpad");
@@ -1811,6 +1826,9 @@ $("#pc-type-form").addEventListener("submit", async (e) => {
 // --- Agents ------------------------------------------------------------------
 
 let claudeBusy = false;
+let geminiBusy = false;
+let lastClaude = { on: false, ready: false, folder: "~/Work", mode: "auto" };
+let lastGemini = { on: false, ready: false, name: "" };
 
 function el(tag, cls = "", text = "") {
   const node = document.createElement(tag);
@@ -1826,22 +1844,41 @@ function untilText(iso) {
   if (min < 60) return `resets in ${min} min`;
   const h = Math.floor(min / 60);
   if (h < 24) return `resets in ${h}h ${min % 60 ? `${min % 60}m` : ""}`.trim();
-  const d = Math.round(h / 24);
-  return `resets in ${d} day${d > 1 ? "s" : ""}`;
+  const d = Math.floor(h / 24);
+  const rem = h % 24;
+  return rem ? `resets in ${d}d ${rem}h` : `resets in ${d} day${d > 1 ? "s" : ""}`;
 }
 
 function renderClaude(c) {
+  lastClaude = { ...lastClaude, ...c };
+  const cur = lastClaude;
   const toggle = $("#claude-toggle");
-  toggle.setAttribute("aria-pressed", String(!!c.on));
+  toggle.setAttribute("aria-pressed", String(!!cur.on));
   toggle.disabled = claudeBusy;
-  $("#claude-sub").textContent = claudeBusy ? (c.on ? "Turning off…" : "Starting…")
-    : !c.on ? "Off" : c.ready ? `On in ${c.folder}` : "Connecting…";
+  const dot = $("#claude-dot");
+  dot.classList.toggle("on", !!cur.on && !!cur.ready);
+  dot.classList.toggle("wait", claudeBusy || (!!cur.on && !cur.ready));
+  $("#claude-sub").textContent = claudeBusy ? (cur.on ? "Turning off…" : "Starting…")
+    : !cur.on ? "Off" : cur.ready ? `${cur.folder} · ${cur.mode}` : "Connecting…";
   const open = $("#claude-open");
-  open.hidden = !(c.on && c.ready && c.link);
-  if (c.link) open.href = c.link;
-  $("#claude-note").textContent = c.on
-    ? `Sessions you start in the Claude app run on the PC in ${c.folder}, in ${c.mode} mode like at the desk. Stays on until you turn it off; needs the PC awake.`
-    : "Runs Claude Code on the PC so the Claude app can start sessions there. Needs the PC awake.";
+  open.hidden = !(cur.on && cur.ready && cur.link);
+  if (cur.link) open.href = cur.link;
+}
+
+function renderGemini(g) {
+  lastGemini = { ...lastGemini, ...g };
+  const cur = lastGemini;
+  const toggle = $("#gemini-toggle");
+  toggle.setAttribute("aria-pressed", String(!!cur.on));
+  toggle.disabled = geminiBusy;
+  const dot = $("#gemini-dot");
+  dot.classList.toggle("on", !!cur.on && !!cur.ready);
+  dot.classList.toggle("wait", geminiBusy || (!!cur.on && !cur.ready));
+  $("#gemini-sub").textContent = geminiBusy ? (cur.on ? "Turning off…" : "Starting…")
+    : !cur.on ? "Off" : cur.ready ? (cur.name || "Ready") : "Connecting…";
+  const open = $("#gemini-open");
+  open.hidden = !(cur.on && cur.ready && cur.link);
+  if (cur.link) open.href = cur.link;
 }
 
 function renderUsage(list) {
@@ -1854,16 +1891,18 @@ function renderUsage(list) {
   for (const a of list) {
     const card = el("div", "usage-card");
     const head = el("div", "usage-head");
-    head.append(el("b", "", a.name), el("small", "", [a.tier, a.age > 1800 ? `${Math.round(a.age / 60)} min old` : ""].filter(Boolean).join(" · ")));
+    const meta = [a.tier, a.stale ? "cached" : "", a.age > 1800 ? `${Math.round(a.age / 60)} min old` : ""].filter(Boolean).join(" · ");
+    head.append(el("b", "", a.name), el("small", "", meta));
     card.append(head);
     for (const l of a.limits) {
       const pct = Math.round(l.percent * 100);
-      const row = el("div", "meter" + (l.percent >= 0.9 ? " high" : ""));
+      const tone = l.percent >= 0.9 ? " high" : l.percent >= 0.75 ? " warn" : "";
+      const row = el("div", "meter" + tone);
       const top = el("div", "meter-top");
       top.append(el("span", "", l.label), el("em", "", `${pct}%`));
       const bar = el("i");
       const fill = el("b");
-      fill.style.width = `${Math.max(pct, 1)}%`;
+      fill.style.width = `${pct > 0 ? Math.max(pct, 2) : 0}%`;
       bar.append(fill);
       row.append(top, bar);
       const until = untilText(l.resetsAt);
@@ -1877,7 +1916,8 @@ function renderUsage(list) {
 async function loadAgents() {
   try {
     const r = await api("/api/agents");
-    renderClaude(r.claude);
+    if (r.claude) renderClaude(r.claude);
+    if (r.gemini) renderGemini(r.gemini);
     renderUsage(r.usage || []);
   } catch (e) {
     toast(e.message, true);
@@ -1902,7 +1942,25 @@ $("#claude-toggle").addEventListener("click", async () => {
   }
 });
 
-setInterval(() => { if (tab === "agents" && !document.hidden && !claudeBusy) loadAgents(); }, 30000);
+$("#gemini-toggle").addEventListener("click", async () => {
+  if (geminiBusy) return;
+  buzz();
+  const on = $("#gemini-toggle").getAttribute("aria-pressed") !== "true";
+  geminiBusy = true;
+  renderGemini({ on: !on });
+  try {
+    const r = await api("/api/agents/gemini", { on });
+    geminiBusy = false;
+    renderGemini(r.gemini);
+    toast(on ? (r.gemini.ready ? "Gemini is ready in Antigravity" : "Gemini is still connecting") : "Gemini is off");
+  } catch (e) {
+    geminiBusy = false;
+    toast(e.message, true);
+    loadAgents();
+  }
+});
+
+setInterval(() => { if (tab === "agents" && !document.hidden && !claudeBusy && !geminiBusy) loadAgents(); }, 30000);
 
 const NIGHT_KEY = "cc_goodnight";
 const NIGHT_DEFAULT = { living: true, bedroom: true, peak: true, lights: true, sleep: false };

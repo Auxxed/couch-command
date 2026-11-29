@@ -18,14 +18,16 @@ pick a profile or stop a heat cycle, nothing else: the phone never heats it.
 State lives in $XDG_STATE_HOME/couch-command/config.json.
 """
 
+import atexit
 import base64
 import copy
+import datetime
+import errno
+import fcntl
 import hashlib
 import hmac
 import http.client
 import http.server
-import datetime
-import fcntl
 import ipaddress
 import json
 import math
@@ -38,6 +40,7 @@ import socket
 import socketserver
 import ssl
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
@@ -75,9 +78,9 @@ DEFAULTS = {"pc_input": "HDMI_2", "streamer_input": "HDMI_1", "ps5_input": "",
             "game_night": "stream", "stream_app": "Steam",
             # The TV's picture on the Streamer's input during a stream, and the one to put back.
             "stream_picture": "game", "movie_picture": "filmMaker",
-            # Agents tab: where Claude Code Remote Control runs, and its permission mode (the same
-            # one `omarchy agent` starts Claude with at the desk).
-            "claude_dir": "~/Work", "claude_mode": "auto"}
+            # Agents tab: where Claude Code Remote Control runs, its permission mode (the same
+            # one `omarchy agent` starts Claude with at the desk), and optional Gemini instance name.
+            "claude_dir": "~/Work", "claude_mode": "auto", "gemini_name": ""}
 # The LG names an HDMI input after the device on it (over HDMI-CEC): "PS5", "PlayStation 5".
 PS5_LABEL = re.compile(r"\bps ?5\b|playstation", re.I)
 KEYS = {"up", "down", "left", "right", "ok", "back", "home", "settings", "playpause", "next", "previous"}
@@ -560,7 +563,7 @@ def emulator_games():
         return []
     out = []
     try:
-        con = sqlite3.connect(f"file:{OMAKADE_DB}?mode=ro", uri=True, timeout=2)
+        con = sqlite3.connect(f"file:{urllib.parse.quote(OMAKADE_DB)}?mode=ro", uri=True, timeout=2)
     except sqlite3.Error:
         return []
     try:
@@ -1239,17 +1242,52 @@ def goodnight(cfg, parts):
 
 
 # --- Agents ---------------------------------------------------------------------------------
-# Claude Code Remote Control: `claude remote-control` in claude_dir, as a background user unit,
-# lets the Claude app on the phone start sessions that run on this PC. Claude records the live
-# server's environment in ~/.claude/projects/<dir>/bridge-pointer.json, so its screen output
-# (a status line redrawn several times a second) goes nowhere instead of into the journal.
+# Claude Code Remote Control (`claude remote-control` in claude_dir, as a background user unit)
+# and Gemini / Antigravity Remote Control (`agy remote-control`, as antigravity-cli-daemon) let
+# the phone start sessions that run on this PC. Claude records the live server's environment in
+# ~/.claude/projects/<dir>/bridge-pointer.json (its redrawn status line goes to /dev/null);
+# Antigravity records this machine's instance name in ~/.gemini/config/config.json.
 # Usage meters come from the records Omarchy's Agents bar plugin keeps.
 CLAUDE_UNIT = "couch-claude-remote"
 CLAUDE_HOME = os.path.join(HOME, ".claude")
 CLAUDE_MODES = ("default", "acceptEdits", "auto", "plan", "dontAsk", "bypassPermissions")
+GEMINI_UNIT = "antigravity-cli-daemon.service"
+GEMINI_CONFIG = os.path.join(HOME, ".gemini", "config", "config.json")
+GEMINI_LINK = "https://antigravity.google.com"
+GEMINI_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 AGENT_USAGE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"),
                            "omarchy/agents/usage")
-AGENT_FIRST = ("claude", "codex", "grok")
+AGENT_FIRST = ("claude", "agy", "codex", "grok")
+_agents_lock = threading.Lock()
+
+
+def _read_json_file(path, limit=256 * 1024):
+    """Read a small regular JSON object without following symlinks."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return {}
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+            return {}
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            fd = -1
+            data = json.loads(f.read(limit))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _display_folder(folder):
+    if folder == HOME:
+        return "~"
+    if folder.startswith(HOME + "/"):
+        return "~/" + folder[len(HOME) + 1:]
+    return folder
 
 
 def claude_dir(cfg):
@@ -1261,22 +1299,21 @@ def unit_pid(unit):
     props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line) if ok else {}
     if props.get("ActiveState") not in ("active", "activating"):
         return 0
-    return int(props.get("MainPID") or 0) or -1  # -1: running, pid not known yet
+    try:
+        return int(props.get("MainPID") or 0) or -1  # -1: running, pid not known yet
+    except ValueError:
+        return -1
 
 
 def bridge_pointer(folder):
     path = os.path.join(CLAUDE_HOME, "projects", re.sub(r"[^A-Za-z0-9]", "-", folder), "bridge-pointer.json")
-    try:
-        with open(path) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
+    return _read_json_file(path, limit=64 * 1024)
 
 
 def claude_remote(cfg):
     folder = claude_dir(cfg)
     pid = unit_pid(CLAUDE_UNIT)
-    out = {"on": bool(pid), "ready": False, "folder": folder.replace(HOME, "~", 1),
+    out = {"on": bool(pid), "ready": False, "folder": _display_folder(folder),
            "mode": cfg.get("claude_mode") or "default"}
     pointer = bridge_pointer(folder)
     env = pointer.get("environmentId") or ""
@@ -1287,29 +1324,83 @@ def claude_remote(cfg):
 
 
 def claude_remote_set(cfg, on, wait=20):
-    if not on:
-        run(["systemctl", "--user", "stop", CLAUDE_UNIT])
-        return claude_remote(cfg)
-    folder = claude_dir(cfg)
-    mode = cfg.get("claude_mode") or "default"
-    if not os.path.isdir(folder):
-        raise RuntimeError(f"{folder} isn't a folder")
-    if mode not in CLAUDE_MODES:
-        raise RuntimeError(f"claude_mode {mode!r} isn't one Claude knows")
-    if not unit_pid(CLAUDE_UNIT):
-        run(["systemctl", "--user", "reset-failed", CLAUDE_UNIT])
-        ok, out = run(["systemd-run", "--user", "--unit", CLAUDE_UNIT, "--collect",
-                       "--description", "Claude Remote Control (Couch Command)",
-                       "-p", f"WorkingDirectory={folder}", "-p", "StandardOutput=null",
-                       "claude", "remote-control", "--permission-mode", mode])
-        if not ok:
-            raise RuntimeError("couldn't start Claude: " + (out.splitlines() or ["no answer"])[-1][:120])
-    wait_for(lambda: claude_remote(cfg)["ready"] or not unit_pid(CLAUDE_UNIT), wait, 0.5)
-    state = claude_remote(cfg)
-    if not state["on"]:
-        ok, log = run(["journalctl", "--user", "-u", CLAUDE_UNIT, "-n", "3", "-o", "cat", "--no-pager"])
-        raise RuntimeError("Claude stopped right away" + (": " + log.splitlines()[-1][:120] if ok and log.strip() else ""))
-    return state
+    with _agents_lock:
+        if not on:
+            run(["systemctl", "--user", "stop", CLAUDE_UNIT])
+            return claude_remote(cfg)
+        folder = claude_dir(cfg)
+        mode = cfg.get("claude_mode") or "default"
+        if not os.path.isdir(folder):
+            raise RuntimeError(f"{folder} isn't a folder")
+        if mode not in CLAUDE_MODES:
+            raise RuntimeError(f"claude_mode {mode!r} isn't one Claude knows")
+        if not unit_pid(CLAUDE_UNIT):
+            run(["systemctl", "--user", "reset-failed", CLAUDE_UNIT])
+            ok, out = run(["systemd-run", "--user", "--unit", CLAUDE_UNIT, "--collect",
+                           "--description", "Claude Remote Control (Couch Command)",
+                           "-p", f"WorkingDirectory={folder}", "-p", "StandardOutput=null",
+                           "claude", "remote-control", "--permission-mode", mode])
+            if not ok:
+                raise RuntimeError("couldn't start Claude: " + (out.splitlines() or ["no answer"])[-1][:120])
+        wait_for(lambda: claude_remote(cfg)["ready"] or not unit_pid(CLAUDE_UNIT), wait, 0.5)
+        state = claude_remote(cfg)
+        if not state["on"]:
+            ok, log = run(["journalctl", "--user", "-u", CLAUDE_UNIT, "-n", "3", "-o", "cat", "--no-pager"])
+            raise RuntimeError("Claude stopped right away" + (": " + log.splitlines()[-1][:120] if ok and log.strip() else ""))
+        return state
+
+
+def gemini_hostname():
+    """The CLI remote-control instance name Antigravity saves in ~/.gemini/config/config.json."""
+    cfg = _read_json_file(GEMINI_CONFIG, limit=64 * 1024)
+    user = cfg.get("userSettings")
+    name = user.get("cliRemoteControlHostname") if isinstance(user, dict) else ""
+    if not isinstance(name, str):
+        return ""
+    name = name.strip()
+    return name[:64] if GEMINI_NAME_RE.fullmatch(name) else ""
+
+
+def gemini_remote(cfg):
+    pid = unit_pid(GEMINI_UNIT)
+    name = gemini_hostname() or str(cfg.get("gemini_name") or "").strip()[:64]
+    ready = bool(pid > 0)
+    out = {"on": bool(pid), "ready": ready, "name": name}
+    if ready:
+        out["link"] = GEMINI_LINK
+    return out
+
+
+def _clean_agy_error(out):
+    lines = [line.strip() for line in (out or "").splitlines() if line.strip()]
+    real = [line for line in lines if "composite_token_storage.go" not in line]
+    return ((real or lines or ["no answer"])[-1])[:120]
+
+
+def gemini_remote_set(cfg, on, wait=15):
+    with _agents_lock:
+        if not on:
+            run(["agy", "remote-control", "stop"], timeout=15)
+            if unit_pid(GEMINI_UNIT):
+                run(["systemctl", "--user", "stop", GEMINI_UNIT])
+            return gemini_remote(cfg)
+        name = str(cfg.get("gemini_name") or "").strip()
+        if name and not GEMINI_NAME_RE.fullmatch(name):
+            raise RuntimeError(f"gemini_name {name!r} isn't a valid instance name")
+        if not unit_pid(GEMINI_UNIT):
+            cmd = ["agy", "remote-control", "start", "--session"]
+            if name:
+                cmd += ["--name", name]
+            ok, out = run(cmd, timeout=20)
+            if not ok:
+                raise RuntimeError("couldn't start Gemini: " + _clean_agy_error(out))
+        wait_for(lambda: (gemini_remote(cfg)["ready"] and bool(gemini_hostname())) or not unit_pid(GEMINI_UNIT),
+                 wait, 0.5)
+        state = gemini_remote(cfg)
+        if not state["on"]:
+            ok, log = run(["journalctl", "--user", "-u", GEMINI_UNIT, "-n", "3", "-o", "cat", "--no-pager"])
+            raise RuntimeError("Gemini stopped right away" + (": " + log.splitlines()[-1][:120] if ok and log.strip() else ""))
+        return state
 
 
 def agent_usage(now=None):
@@ -1321,19 +1412,16 @@ def agent_usage(now=None):
     except OSError:
         return []
     for name in names:
-        try:
-            with open(os.path.join(AGENT_USAGE, name)) as f:
-                rec = json.loads(f.read(256 * 1024))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(rec, dict) or not rec.get("ready"):
+        rec = _read_json_file(os.path.join(AGENT_USAGE, name), limit=256 * 1024)
+        if not rec or not rec.get("ready"):
             continue
         limits = []
         for lim in rec.get("limits") or []:
-            if not isinstance(lim, dict) or not isinstance(lim.get("percent"), (int, float)):
+            pct = lim.get("percent") if isinstance(lim, dict) else None
+            if isinstance(pct, bool) or not isinstance(pct, (int, float)) or not math.isfinite(pct):
                 continue
             limits.append({"label": str(lim.get("title") or lim.get("label") or "Limit")[:40],
-                           "percent": max(0.0, min(1.0, float(lim["percent"]))),
+                           "percent": max(0.0, min(1.0, float(pct))),
                            "resetsAt": str(lim.get("resetsAt") or "")[:40]})
         if not limits:
             continue
@@ -1343,7 +1431,7 @@ def agent_usage(now=None):
             updated = 0
         out.append({"id": str(rec.get("id") or name[:-5])[:30], "name": str(rec.get("name") or name[:-5])[:30],
                     "tier": str(rec.get("tierLabel") or "")[:30], "limits": limits[:6],
-                    "age": int(now - updated) if updated else None, "stale": bool(rec.get("limitsStale"))})
+                    "age": max(0, int(now - updated)) if updated else None, "stale": bool(rec.get("limitsStale"))})
     out.sort(key=lambda a: (AGENT_FIRST.index(a["id"]) if a["id"] in AGENT_FIRST else len(AGENT_FIRST), a["name"]))
     # Grok Bot only repeats a pool Grok already shows: leave out an agent with nothing new.
     shown, kept = set(), []
@@ -1365,7 +1453,7 @@ UINPUT = "/dev/uinput"
 EV_SYN, EV_KEY, EV_REL = 0, 1, 2
 REL_X, REL_Y, REL_HWHEEL, REL_WHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES = 0, 1, 6, 8, 11, 12
 UI_SET_EVBIT, UI_SET_KEYBIT, UI_SET_RELBIT = 0x40045564, 0x40045565, 0x40045566
-UI_DEV_SETUP, UI_DEV_CREATE = 0x405C5503, 0x5501  # struct uinput_setup is 92 bytes
+UI_DEV_SETUP, UI_DEV_CREATE, UI_DEV_DESTROY = 0x405C5503, 0x5501, 0x5502  # struct uinput_setup is 92 bytes
 BUS_VIRTUAL = 0x06
 PC_BUTTONS = {"left": 0x110, "right": 0x111, "middle": 0x112}
 PC_KEYS = {"esc": 1, "backspace": 14, "tab": 15, "enter": 28, "space": 57, "home": 102, "up": 103,
@@ -1409,7 +1497,7 @@ class VirtualInput:
         if self.fd is not None:
             return
         try:
-            fd = os.open(self.path, os.O_WRONLY | os.O_NONBLOCK)
+            fd = os.open(self.path, os.O_WRONLY | os.O_NONBLOCK | os.O_CLOEXEC)
         except OSError as e:
             raise RuntimeError(f"can't make a virtual mouse ({e.strerror or e})") from None
         try:
@@ -1428,35 +1516,68 @@ class VirtualInput:
         self.fd = fd
         time.sleep(0.2)  # let the compositor take the new device before its first event
 
-    def _send(self, events):
-        """events: a list of reports, each a list of (type, code, value); SYN after each."""
+    def close(self):
+        with self.lock:
+            fd, self.fd = self.fd, None
+            if fd is not None:
+                try:
+                    fcntl.ioctl(fd, UI_DEV_DESTROY)
+                except OSError:
+                    pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def _send_locked(self, events):
+        """Write packed input_events while holding self.lock; resets fd on device error."""
         data = b"".join(b"".join(struct.pack("llHHi", 0, 0, t, c, v) for t, c, v in report)
                         + struct.pack("llHHi", 0, 0, EV_SYN, 0, 0) for report in events)
-        with self.lock:
-            self._open()
+        self._open()
+        view = memoryview(data)
+        retries = 0
+        while view:
             try:
-                os.write(self.fd, data)
+                n = os.write(self.fd, view)
+                view = view[n:]
+                retries = 0
             except OSError as e:
+                if e.errno in (errno.EINTR, errno.EAGAIN) and retries < 5:
+                    retries += 1
+                    time.sleep(0.002)
+                    continue
+                fd, self.fd = self.fd, None
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
                 raise RuntimeError(f"the virtual mouse stopped answering ({e.strerror or e})") from None
 
+    def _send(self, events):
+        """events: a list of reports, each a list of (type, code, value); SYN after each."""
+        with self.lock:
+            self._send_locked(events)
+
     def move(self, dx=0, dy=0, wheel=0, hwheel=0):
-        report = []
-        if dx:
-            report.append((EV_REL, REL_X, dx))
-        if dy:
-            report.append((EV_REL, REL_Y, dy))
-        for i, (amount, hi, lo) in enumerate(((wheel, REL_WHEEL_HI_RES, REL_WHEEL),
-                                              (hwheel, REL_HWHEEL_HI_RES, REL_HWHEEL))):
-            if not amount:
-                continue
-            report.append((EV_REL, hi, amount))
-            self.wheel[i] += amount
-            clicks = int(self.wheel[i] / WHEEL_NOTCH)
-            if clicks:
-                report.append((EV_REL, lo, clicks))
-                self.wheel[i] -= clicks * WHEEL_NOTCH
-        if report:
-            self._send([report])
+        with self.lock:
+            report = []
+            if dx:
+                report.append((EV_REL, REL_X, dx))
+            if dy:
+                report.append((EV_REL, REL_Y, dy))
+            for i, (amount, hi, lo) in enumerate(((wheel, REL_WHEEL_HI_RES, REL_WHEEL),
+                                                  (hwheel, REL_HWHEEL_HI_RES, REL_HWHEEL))):
+                if not amount:
+                    continue
+                report.append((EV_REL, hi, amount))
+                self.wheel[i] += amount
+                clicks = int(self.wheel[i] / WHEEL_NOTCH)
+                if clicks:
+                    report.append((EV_REL, lo, clicks))
+                    self.wheel[i] -= clicks * WHEEL_NOTCH
+            if report:
+                self._send_locked([report])
 
     def button(self, name, action="click"):
         code = PC_BUTTONS[name]
@@ -1467,8 +1588,9 @@ class VirtualInput:
 
     def release(self):
         """Lets go of every button and Shift, in case the phone dropped a release."""
-        if self.fd is not None:
-            self._send([[(EV_KEY, code, 0) for code in (*PC_BUTTONS.values(), KEY_SHIFT)]])
+        with self.lock:
+            if self.fd is not None:
+                self._send_locked([[(EV_KEY, code, 0) for code in (*PC_BUTTONS.values(), KEY_SHIFT)]])
 
     def key(self, name):
         code = PC_KEYS[name]
@@ -1492,6 +1614,8 @@ class VirtualInput:
 
 
 PC_INPUT = VirtualInput()
+atexit.register(PC_INPUT.close)
+_pointer_lock = threading.Lock()
 _pointer_home = {"pos": None}  # where the pointer was on the desk before the PC tab took it
 
 
@@ -1533,22 +1657,23 @@ def move_cursor(x, y):
 
 def pointer_to_tv(on):
     """The PC tab moves the pointer onto whatever the TV shows, and back where it was after."""
-    screen = tv_screen()
-    pos = cursor_pos()
-    box = _logical_box(screen) if screen else None
-    inside = bool(box and pos and box[0] <= pos[0] < box[0] + box[2] and box[1] <= pos[1] < box[1] + box[3])
-    if on:
-        if not box:
-            return {"screen": "desk"}
-        if not inside:
-            _pointer_home["pos"] = pos
-            move_cursor(box[0] + box[2] / 2, box[1] + box[3] / 2)
-        return {"screen": "tv"}
-    PC_INPUT.release()
-    home, _pointer_home["pos"] = _pointer_home["pos"], None
-    if home and (inside or not box):
-        move_cursor(*home)
-    return {"screen": "desk"}
+    with _pointer_lock:
+        screen = tv_screen()
+        pos = cursor_pos()
+        box = _logical_box(screen) if screen else None
+        inside = bool(box and pos and box[0] <= pos[0] < box[0] + box[2] and box[1] <= pos[1] < box[1] + box[3])
+        if on:
+            if not box:
+                return {"screen": "desk"}
+            if not inside:
+                _pointer_home["pos"] = pos
+                move_cursor(box[0] + box[2] / 2, box[1] + box[3] / 2)
+            return {"screen": "tv"}
+        PC_INPUT.release()
+        home, _pointer_home["pos"] = _pointer_home["pos"], None
+        if home and (inside or not box):
+            move_cursor(*home)
+        return {"screen": "desk"}
 
 
 def _clamped(data, key, limit):
@@ -2672,7 +2797,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/api/agents":
             with _cfg_lock:
                 cfg = load_config()
-            return self.json({"ok": True, "claude": claude_remote(cfg), "usage": agent_usage()})
+            return self.json({"ok": True, "claude": claude_remote(cfg),
+                              "gemini": gemini_remote(cfg), "usage": agent_usage()})
         if path == "/api/games":
             fresh = "fresh" in urllib.parse.urlsplit(self.path).query
             games = [{k: g[k] for k in ("id", "name", "source")} | {"art": bool(g["art"])}
@@ -2933,6 +3059,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not isinstance(data.get("on"), bool):
                 raise ValueError("on is true or false")
             return {"claude": claude_remote_set(cfg, data["on"])}
+        if path == "/api/agents/gemini":
+            if not isinstance(data.get("on"), bool):
+                raise ValueError("on is true or false")
+            return {"gemini": gemini_remote_set(cfg, data["on"])}
         if path == "/api/goodnight":
             parts = {k: data.get(k, False) for k in GOODNIGHT_PARTS}
             if not all(isinstance(v, bool) for v in parts.values()):

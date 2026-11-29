@@ -1921,7 +1921,7 @@ class Goodnight(WebCase):
 
 
 class Agents(WebCase):
-    """Agents tab: Claude Remote Control as a user unit, and the Agents plugin's usage records."""
+    """Agents tab: Claude & Gemini Remote Control, and the Agents plugin's usage records."""
 
     def setUp(self):
         super().setUp()
@@ -1930,28 +1930,40 @@ class Agents(WebCase):
         self.usage = os.path.join(self.root, "usage")
         self.home = os.path.join(self.root, "claude")
         self.work = os.path.join(self.root, "Work")
+        self.gemini_cfg = os.path.join(self.root, "gemini-config.json")
         for d in (self.usage, self.home, self.work):
             os.makedirs(d)
-        self.saved = (couchd.AGENT_USAGE, couchd.CLAUDE_HOME, couchd.run, couchd.load_config)
-        couchd.AGENT_USAGE, couchd.CLAUDE_HOME = self.usage, self.home
-        self.calls, self.unit = [], {"state": "inactive", "pid": 0}
+        self.saved = (couchd.AGENT_USAGE, couchd.CLAUDE_HOME, couchd.GEMINI_CONFIG,
+                      couchd.run, couchd.load_config)
+        couchd.AGENT_USAGE, couchd.CLAUDE_HOME, couchd.GEMINI_CONFIG = self.usage, self.home, self.gemini_cfg
+        self.calls = []
+        self.unit = {"state": "inactive", "pid": 0}
+        self.gemini_unit = {"state": "inactive", "pid": 0}
         real_load = couchd.load_config
-        couchd.load_config = lambda: real_load() | {"claude_dir": self.work, "claude_mode": "auto"}
+        couchd.load_config = lambda: real_load() | {"claude_dir": self.work, "claude_mode": "auto", "gemini_name": ""}
 
         def fake_run(cmd, timeout=10):
             self.calls.append(cmd)
             if cmd[:3] == ["systemctl", "--user", "show"]:
-                return True, f"ActiveState={self.unit['state']}\nMainPID={self.unit['pid']}\n"
+                u = self.gemini_unit if cmd[3] == couchd.GEMINI_UNIT else self.unit
+                return True, f"ActiveState={u['state']}\nMainPID={u['pid']}\n"
             if cmd[0] == "systemd-run":
                 self.unit.update(state="active", pid=4242)
                 self.write_pointer(4242)
             if cmd[:3] == ["systemctl", "--user", "stop"]:
-                self.unit.update(state="inactive", pid=0)
+                u = self.gemini_unit if cmd[3] == couchd.GEMINI_UNIT else self.unit
+                u.update(state="inactive", pid=0)
+            if cmd[:3] == ["agy", "remote-control", "start"]:
+                self.gemini_unit.update(state="active", pid=5353)
+                name = cmd[cmd.index("--name") + 1] if "--name" in cmd else "desk-orbital-axis"
+                self.write_gemini_cfg(name)
+            if cmd[:3] == ["agy", "remote-control", "stop"]:
+                self.gemini_unit.update(state="inactive", pid=0)
             return True, ""
         couchd.run = fake_run
 
     def tearDown(self):
-        couchd.AGENT_USAGE, couchd.CLAUDE_HOME, couchd.run, couchd.load_config = self.saved
+        couchd.AGENT_USAGE, couchd.CLAUDE_HOME, couchd.GEMINI_CONFIG, couchd.run, couchd.load_config = self.saved
         super().tearDown()
 
     def write_pointer(self, pid, env="env_01ABC"):
@@ -1960,25 +1972,36 @@ class Agents(WebCase):
         with open(os.path.join(d, "bridge-pointer.json"), "w") as f:
             json.dump({"environmentId": env, "pid": pid, "dir": self.work}, f)
 
-    def record(self, name, **rec):
-        with open(os.path.join(self.usage, name + ".json"), "w") as f:
-            json.dump({"id": name, "name": name.title(), "ready": True,
+    def write_gemini_cfg(self, hostname):
+        with open(self.gemini_cfg, "w") as f:
+            json.dump({"userSettings": {"cliRemoteControlHostname": hostname}}, f)
+
+    def record(self, agent_id, **rec):
+        with open(os.path.join(self.usage, agent_id + ".json"), "w") as f:
+            json.dump({"id": agent_id, "name": agent_id.title(), "ready": True,
                        "updatedAt": "2026-11-29T07:00:00+00:00"} | rec, f)
 
     def test_usage_ready_agents_claude_first_and_no_repeats(self):
         weekly = {"label": "Weekly", "title": "Shared Weekly", "percent": 0.18, "resetsAt": "2026-12-03T16:56:06Z"}
         self.record("grok", limits=[weekly, {"label": "Chat", "percent": 0.11, "resetsAt": ""}])
         self.record("grok-bot", limits=[weekly])                       # only Grok's pool again
+        self.record("agy", name="Gemini", tierLabel="Pro",
+                    limits=[{"label": "Session (5-hour)", "title": "Session", "percent": 0.45},
+                            {"label": "Bad", "percent": True}])        # bool percent ignored
         self.record("claude", tierLabel="Max 5x", limits=[{"label": "Session (5-hour)", "percent": 1.4}])
         self.record("codex", ready=False, limits=[{"label": "x", "percent": 0.5}])  # not signed in
         self.record("cursor", limits=[])                               # nothing to show
         with open(os.path.join(self.usage, "broken.json"), "w") as f:
             f.write("{not json")
         usage = couchd.agent_usage(now=datetime_ts("2026-11-29T07:10:00+00:00"))
-        self.assertEqual([a["id"] for a in usage], ["claude", "grok"])
+        self.assertEqual([a["id"] for a in usage], ["claude", "agy", "grok"])
         self.assertEqual(usage[0]["limits"][0]["percent"], 1.0)        # clamped
         self.assertEqual(usage[0]["age"], 600)
-        self.assertEqual(usage[1]["limits"][0]["label"], "Shared Weekly")
+        self.assertEqual(len(usage[1]["limits"]), 1)                   # bool percent skipped
+        self.assertEqual(usage[2]["limits"][0]["label"], "Shared Weekly")
+        # Future updatedAt clamps age to 0 instead of going negative.
+        future_usage = couchd.agent_usage(now=datetime_ts("2026-11-29T06:00:00+00:00"))
+        self.assertEqual(future_usage[0]["age"], 0)
 
     def test_claude_link_only_from_the_running_server(self):
         cfg = couchd.load_config()
@@ -1990,6 +2013,12 @@ class Agents(WebCase):
         self.assertEqual(state["link"], "https://claude.ai/code?environment=env_01ABC")
         self.write_pointer(999, env="env_1?x=<script>")
         self.assertFalse(couchd.claude_remote(cfg)["ready"])
+        # Non-dict bridge-pointer JSON doesn't crash, and _display_folder respects path boundaries.
+        d = os.path.join(self.home, "projects", re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(self.work)))
+        with open(os.path.join(d, "bridge-pointer.json"), "w") as f:
+            f.write("[]")
+        self.assertFalse(couchd.claude_remote(cfg)["ready"])
+        self.assertEqual(couchd._display_folder(couchd.HOME + "2"), couchd.HOME + "2")
 
     def test_turn_on_and_off_from_the_phone(self):
         cookie = self.login()
@@ -2007,14 +2036,47 @@ class Agents(WebCase):
         self.assertEqual((status, body["claude"]["on"]), (200, False))
         self.assertIn(["systemctl", "--user", "stop", couchd.CLAUDE_UNIT], self.calls)
 
+    def test_gemini_remote_on_and_off_from_the_phone(self):
+        cookie = self.login()
+        status, body, _ = self.request("GET", "/api/agents", None, cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["gemini"], {"on": False, "ready": False, "name": ""})
+        status, body, _ = self.request("POST", "/api/agents/gemini", {"on": True}, cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["gemini"], {"on": True, "ready": True,
+                                          "name": "desk-orbital-axis", "link": couchd.GEMINI_LINK})
+        self.assertIn(["agy", "remote-control", "start", "--session"], self.calls)
+        # On again: no second start.
+        self.request("POST", "/api/agents/gemini", {"on": True}, cookie)
+        self.assertEqual(sum(c[:3] == ["agy", "remote-control", "start"] for c in self.calls), 1)
+        # Off stops the daemon.
+        status, body, _ = self.request("POST", "/api/agents/gemini", {"on": False}, cookie)
+        self.assertEqual((status, body["gemini"]["on"]), (200, False))
+        self.assertIn(["agy", "remote-control", "stop"], self.calls)
+        # Custom gemini_name is forwarded to --name.
+        couchd.load_config = lambda: self.saved[4]() | {"claude_dir": self.work, "claude_mode": "auto",
+                                                        "gemini_name": "living-room-pc"}
+        status, body, _ = self.request("POST", "/api/agents/gemini", {"on": True}, cookie)
+        self.assertEqual((status, body["gemini"]["name"]), (200, "living-room-pc"))
+        self.assertIn(["agy", "remote-control", "start", "--session", "--name", "living-room-pc"], self.calls)
+        # Bad hostname in config.json is ignored.
+        self.write_gemini_cfg("bad name <script>")
+        self.assertEqual(couchd.gemini_hostname(), "")
+
     def test_refusals(self):
         cookie = self.login()
         self.assertEqual(self.request("POST", "/api/agents/claude", {"on": "yes"}, cookie)[0], 400)
         self.assertEqual(self.request("POST", "/api/agents/claude", {"on": True})[0], 401)
+        self.assertEqual(self.request("POST", "/api/agents/gemini", {"on": "yes"}, cookie)[0], 400)
+        self.assertEqual(self.request("POST", "/api/agents/gemini", {"on": True})[0], 401)
         self.assertEqual(self.request("GET", "/api/agents")[0], 401)
-        couchd.load_config = lambda: self.saved[3]() | {"claude_dir": self.work, "claude_mode": "yolo"}
+        couchd.load_config = lambda: self.saved[4]() | {"claude_dir": self.work, "claude_mode": "yolo"}
         self.assertEqual(self.request("POST", "/api/agents/claude", {"on": True}, cookie)[0], 400)
         self.assertFalse(any(c[0] == "systemd-run" for c in self.calls))
+        couchd.load_config = lambda: self.saved[4]() | {"claude_dir": self.work, "claude_mode": "auto",
+                                                        "gemini_name": "../bad name"}
+        self.assertEqual(self.request("POST", "/api/agents/gemini", {"on": True}, cookie)[0], 400)
+        self.assertFalse(any(c[:3] == ["agy", "remote-control", "start"] for c in self.calls))
 
 
 def datetime_ts(iso):
