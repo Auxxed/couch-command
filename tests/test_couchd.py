@@ -99,6 +99,15 @@ class Parsing(unittest.TestCase):
         self.assertEqual(names, ["Pirate B", "Game A"])  # Proton filtered, newest first
         self.assertTrue(games[1]["art"].endswith("library_capsule.jpg"))
         self.assertEqual(games[0]["launch"], ["steam", f"steam://rungameid/{(7 << 32) | 0x02000000}"])
+        self.assertEqual(games[0]["art"], "")  # a shortcut with no custom art
+
+        # Custom art from Steam's grid folder: the portrait cover wins over the wide one.
+        grid = os.path.join(cfg, "grid")
+        os.makedirs(grid, exist_ok=True)
+        open(os.path.join(grid, "7.png"), "wb").close()
+        self.assertTrue(couchd.all_games(fresh=True)[0]["art"].endswith("grid/7.png"))
+        open(os.path.join(grid, "7p.jpg"), "wb").close()
+        self.assertTrue(couchd.all_games(fresh=True)[0]["art"].endswith("grid/7p.jpg"))
 
     def test_theme_css(self):
         theme = couchd.THEME

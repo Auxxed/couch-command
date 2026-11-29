@@ -456,6 +456,17 @@ def steam_art(appid):
     return legacy if os.path.isfile(legacy) else ""
 
 
+def grid_art(grid, appid):
+    """Custom art in Steam's userdata/<user>/config/grid: <appid>p is the portrait cover,
+    <appid> the wide one. Non-Steam shortcuts have no other art."""
+    for stem in (f"{appid}p", str(appid)):
+        for ext in ("jpg", "png", "jpeg", "webp"):
+            p = os.path.join(grid, f"{stem}.{ext}")
+            if os.path.isfile(p):
+                return p
+    return ""
+
+
 def steam_games():
     games = []
     for lib in steam_libraries():
@@ -485,7 +496,8 @@ def steam_games():
                 continue
             gameid = (appid << 32) | 0x02000000
             games.append({"id": f"steam:{gameid}", "name": title, "source": "Steam shortcut",
-                          "played": int(entry.get("LastPlayTime") or 0), "art": "",
+                          "played": int(entry.get("LastPlayTime") or 0),
+                          "art": grid_art(os.path.join(os.path.dirname(path), "grid"), appid),
                           "launch": ["steam", f"steam://rungameid/{gameid}"]})
     return games
 
