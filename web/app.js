@@ -5,7 +5,13 @@ const $$ = (sel) => document.querySelectorAll(sel);
 
 let state = null;
 let bed = null;
+let bedNP = null;
+let bedNPTimer = 0;
 let games = [];
+let gameFilter = "all";
+let streamApp = "";
+let streamAppsKey = "";
+let pendingShareUrl = "";
 
 // Which room the remote drives: the living room (LG TV + Streamer + PC) or the
 // bedroom (onn box on the Roku TV). Remembered per phone.
@@ -13,6 +19,7 @@ let room = "living";
 try { if (localStorage.getItem("cc_room") === "bedroom") room = "bedroom"; } catch { /* private mode */ }
 const bedroom = () => room === "bedroom";
 let pollTimer = 0;
+let refreshSeq = 0;
 let lastJobAt = 0;
 
 // --- api ---------------------------------------------------------------------
@@ -116,47 +123,57 @@ document.addEventListener("keydown", (e) => {
 // --- state -------------------------------------------------------------------
 
 async function refresh() {
+  clearTimeout(pollTimer);
+  const seq = ++refreshSeq;
   try {
     if (bedroom()) {
-      bed = await api("/api/bedroom");
+      const next = await api("/api/bedroom");
+      if (seq !== refreshSeq) return;
+      bed = next;
       if (bedroom()) renderBedroom();
     } else {
-      state = await api("/api/state");
+      const next = await api("/api/state");
+      if (seq !== refreshSeq) return;
+      state = next;
       if (!bedroom()) render();
     }
   } catch (e) {
-    if ($("#app").hidden) return;
+    if (seq !== refreshSeq || $("#app").hidden) return;
     $("#status-dot").className = "dot";
     $("#status-text").textContent = e.message;
   }
-  schedule();
+  if (seq === refreshSeq) schedule();
 }
 
 function schedule() {
   clearTimeout(pollTimer);
   if (document.hidden || $("#app").hidden) return;
-  const busy = !bedroom() && state && state.job && state.job.running;
+  const cur = bedroom() ? bed : state;
+  const busy = cur && cur.job && cur.job.running;
   pollTimer = setTimeout(refresh, busy ? 700 : 2500);
 }
 
 function stopPolling() {
   clearTimeout(pollTimer);
+  clearTimeout(bedNPTimer);
   stopPeak();
 }
 
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
-    stopPeak();
+    stopPolling();
   } else if (!$("#app").hidden) {
     refresh();
     pollPeak();
+    if (bedroom()) pollBedNP();
   }
 });
 
 function inputName(id) {
   if (!state) return id;
-  if (id === state.inputs.pc) return "PC";
   if (id === state.inputs.streamer) return "Streamer";
+  if (state.inputs.ps5 && id === state.inputs.ps5 && !state.tvDisplay) return "PS5";
+  if (id === state.inputs.pc) return "PC";
   if (state.inputs.ps5 && id === state.inputs.ps5) return "PS5";
   const found = (state.tv.inputs || []).find((d) => d.id === id);
   return found ? found.label : id;
@@ -173,52 +190,154 @@ function render() {
     : tv.online ? "TV screen off" : "TV off";
 
   const vol = $("#vol-read");
-  vol.textContent = on ? String(tv.volume) : "··";
+  vol.textContent = on && tv.volume != null ? String(tv.volume) : "··";
   $(".controls").classList.toggle("off", !on);
   vol.classList.toggle("muted", !!tv.muted);
 
+  const pcIsPs5 = state.inputs.ps5 && state.inputs.ps5 === state.inputs.pc && !state.tvDisplay;
   $$("#inputs button").forEach((b) => {
-    b.classList.toggle("active", on && state.inputs[b.dataset.input] === tv.input);
+    const key = b.dataset.input;
+    b.classList.toggle("active", on && state.inputs[key] === tv.input && !(key === "pc" && pcIsPs5));
   });
   if (!$("#input-sheet").hidden) renderInputList();
+  if (!$("#tv-sheet").hidden) renderTvControls();
+  renderNowPlaying((tv.streamer && tv.streamer.nowPlaying) || null);
+  renderGameNight();
+}
 
-  // The switch follows the TV display, which the desk keybind also flips.
-  const job = state.job || {};
+function renderGameNight() {
+  const bedOn = bedroom();
+  const src = bedOn ? bed : state;
+  if (!src) return;
+  const job = src.job || {};
   const running = !!job.running;
-  // "PC on TV" is the HDMI cable; Game Night counts as on with the cable or a stream.
-  const cable = !!state.tvDisplay;
-  const streamed = state.gameNight === "stream";
-  const couch = cable || !!state.stream;
-  if (!toggleBusy) $("#tg-couch").setAttribute("aria-pressed", String(cable));
-  $("#tg-couch").disabled = running;
+  const cable = !bedOn && !!src.tvDisplay;
+  const streamed = bedOn || src.gameNight === "stream";
+  const stream = !!src.stream;
+  const sRoom = src.streamRoom || "";
+  const streamHere = stream && (bedOn ? sRoom !== "living" : sRoom !== "bedroom");
+  const streamOther = stream && !streamHere;
+  const activeHere = cable || streamHere;
+  const canEnd = activeHere || streamOther;
 
-  // Game Night button in the top bar: glows while the PC is on the TV.
+  if (!bedOn) {
+    if (!toggleBusy) $("#tg-couch").setAttribute("aria-pressed", String(cable));
+    $("#tg-couch").disabled = running;
+  }
+
+  // Game Night pill in the top bar: works in both rooms.
   const pill = $("#gn-pill");
-  pill.classList.toggle("on", couch && !running);
+  pill.classList.toggle("on", activeHere && !running);
   pill.classList.toggle("busy", running);
-  $("#gn-label").textContent = running ? job.step + "…" : couch ? "Game Night on" : "Game Night";
+  $("#gn-label").textContent = running
+    ? job.step + "…"
+    : activeHere ? (bedOn ? "Streaming" : "Game Night on")
+    : streamOther ? (bedOn ? "Living room" : "Bedroom stream")
+    : "Game Night";
+
+  // Stream app picker (e.g. Steam / Desktop)
+  const apps = src.streamApps || [];
+  const appsBox = $("#gn-apps");
+  const showApps = streamed && apps.length > 1;
+  appsBox.hidden = !showApps;
+  if (showApps) {
+    if (!streamApp || !apps.includes(streamApp)) streamApp = apps[0];
+    const key = apps.join("\0") + "\0" + streamApp;
+    if (key !== streamAppsKey) {
+      streamAppsKey = key;
+      appsBox.replaceChildren(...apps.map((name) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.textContent = name;
+        b.classList.toggle("active", name === streamApp);
+        b.setAttribute("aria-pressed", String(name === streamApp));
+        b.addEventListener("click", () => {
+          buzz();
+          streamApp = name;
+          renderGameNight();
+        });
+        return b;
+      }));
+    }
+  }
 
   // Game Night sheet
   $("#progress").hidden = !running;
   $("#btn-night").disabled = running;
   $("#btn-desk").disabled = running;
+  $("#btn-desk-off").disabled = running;
   $("#btn-party").disabled = running;
-  $("#btn-desk").hidden = !couch || running;
+  $("#btn-party").hidden = bedOn;
+  $("#tg-couch").hidden = bedOn;
+  $("#gn-end-row").hidden = !canEnd || running;
+  $("#btn-desk").textContent = bedOn ? "End stream" : "Back to desk";
   if (running) {
     $("#scene-title").textContent = job.name;
     $("#scene-sub").textContent = job.step + "…";
   } else {
-    $("#scene-title").textContent = couch ? "Game Night is on" : "Game Night";
-    $("#scene-sub").textContent = couch
-      ? (state.stream ? "Streaming the PC to the TV. Pick a game in Games." : "The PC is on the TV. Pick a game in Games, or open Big Picture.")
-      : streamed
-        ? "Wakes the TV and streams Big Picture from the PC to the Streamer. No cable."
-        : "Wakes the TV, puts the PC and sound on it, opens Big Picture.";
-    $("#btn-night").textContent = couch ? "Open Big Picture" : "Start Game Night";
+    const label = streamApp || "Steam";
+    if (bedOn) {
+      $("#scene-title").textContent = activeHere ? "Bedroom stream is on" : "Bedroom Game Night";
+      $("#scene-sub").textContent = activeHere
+        ? "Streaming the PC to the bedroom onn. Pick a game in Games."
+        : streamOther
+          ? "A stream is active in the living room. Moving it here closes that one first."
+          : `Wakes the bedroom TV and streams ${label} to the onn over Moonlight.`;
+      $("#btn-night").textContent = activeHere ? "Reconnect stream" : streamOther ? "Move stream here" : `Stream ${label} to Bedroom`;
+    } else {
+      $("#scene-title").textContent = activeHere ? "Game Night is on" : "Game Night";
+      $("#scene-sub").textContent = activeHere
+        ? (streamHere ? "Streaming the PC to the TV. Pick a game in Games." : "The PC is on the TV. Pick a game in Games, or open Big Picture.")
+        : streamOther
+          ? "A stream is active in the bedroom. Starting here moves it to the living room."
+          : streamed
+            ? `Wakes the TV and streams ${label} from the PC to the Streamer. No cable.`
+            : "Wakes the TV, puts the PC and sound on it, opens Big Picture.";
+      $("#btn-night").textContent = streamHere ? "Reconnect stream"
+        : streamOther ? "Move stream here"
+        : activeHere ? "Open Big Picture" : "Start Game Night";
+    }
     if (job.at && job.at !== lastJobAt) {
       if (lastJobAt) toast(job.error ? `${job.name} failed: ${job.error}` : `${job.name}: done`, !!job.error);
       lastJobAt = job.at;
     }
+  }
+}
+
+function renderNowPlaying(np) {
+  const box = $("#now-playing");
+  if (!np || !np.app) {
+    box.hidden = true;
+    return;
+  }
+  const appLabel = np.appName || np.app.split(".").slice(-1)[0];
+  const stateLabel = np.state === "paused" ? "Paused" : "Playing";
+  $("#np-app").textContent = `${appLabel} · ${stateLabel}`;
+  $("#np-title").textContent = np.title || appLabel;
+  const artist = $("#np-artist");
+  artist.textContent = np.artist || "";
+  artist.hidden = !np.artist;
+  box.hidden = false;
+}
+
+async function pollBedNP() {
+  clearTimeout(bedNPTimer);
+  if (document.hidden || $("#app").hidden || !bedroom()) return;
+  const onn = bed && bed.onn;
+  if (onn && onn.connected && onn.on === true) {
+    try {
+      const data = await api("/api/bedroom/nowplaying");
+      if (bedroom()) {
+        bedNP = data.nowPlaying || null;
+        renderNowPlaying(bedNP);
+      }
+    } catch { /* quiet */ }
+  } else {
+    bedNP = null;
+    if (bedroom()) renderNowPlaying(null);
+  }
+  if (!document.hidden && !$("#app").hidden && bedroom()) {
+    bedNPTimer = setTimeout(pollBedNP, 5000);
   }
 }
 
@@ -235,12 +354,16 @@ function showRoom() {
   $("#inputs").hidden = bedOn;
   $("#bed-inputs").hidden = !bedOn || !(bed && bed.tv && bed.tv.keys);
   if (!bedOn) $(".controls").classList.remove("solo");
-  $("#gn-pill").hidden = bedOn;
+  $("#gn-pill").hidden = false;
   $("#btn-input").hidden = bedOn;
+  $("#btn-tv-controls").hidden = bedOn;
   $("#btn-findremote").hidden = bedOn;
-  if (bedOn) closeInputs();
+  if (bedOn) {
+    closeInputs();
+    closeTvControls();
+  }
   $("#apps-title").textContent = bedOn ? "Bedroom onn apps" : "Streamer apps";
-  $("#type-text").placeholder = bedOn ? "Type on the bedroom TV…" : "Type on the TV…";
+  $("#type-text").placeholder = bedOn ? "Type or paste a link for bedroom…" : "Type or paste a link…";
 }
 
 function renderBedroom() {
@@ -271,6 +394,8 @@ function renderBedroom() {
     const isOnn = b.dataset.bedInput === "onn";
     b.classList.toggle("active", !!tvOn && (isOnn ? !!tv.onOnn : !tv.onOnn && tv.appName === "Roku home"));
   });
+  renderNowPlaying(onnOn ? bedNP : null);
+  renderGameNight();
 }
 
 function speaker() {
@@ -292,19 +417,44 @@ $$("#rooms button").forEach((b) => b.addEventListener("click", () => {
   $("#status-text").textContent = "Connecting…";
   $("#status-dot").className = "dot";
   if (!bedroom()) $("#vol-read").textContent = "··";
+  renderNowPlaying(null);
+  clearTimeout(bedNPTimer);
   loadApps();
-  refresh();
+  refresh().then(() => { if (bedroom()) pollBedNP(); });
 }));
 
 // --- remote ------------------------------------------------------------------
 
 document.addEventListener("click", (e) => {
   const b = e.target.closest("[data-tv]");
-  if (b) act(bedroom() ? "/api/bedroom/tv" : "/api/tv", { action: b.dataset.tv });
+  if (b && b.dataset.tv !== "up" && b.dataset.tv !== "down") {
+    act(bedroom() ? "/api/bedroom/tv" : "/api/tv", { action: b.dataset.tv });
+  }
   const inp = e.target.closest("[data-input]");
   if (inp) act("/api/tv/input", { id: inp.dataset.input });
   const bin = e.target.closest("[data-bed-input]");
   if (bin) act("/api/bedroom/input", { id: bin.dataset.bedInput });
+});
+
+// Volume up/down repeat while held, like the D-pad.
+$$('[data-tv="up"], [data-tv="down"]').forEach((b) => {
+  let delay = 0, repeat = 0;
+  const send = () => act(bedroom() ? "/api/bedroom/tv" : "/api/tv", { action: b.dataset.tv });
+  const stop = () => { clearTimeout(delay); clearInterval(repeat); delay = 0; repeat = 0; };
+  b.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    stop();
+    send();
+    delay = setTimeout(() => { repeat = setInterval(send, 180); }, 450);
+  });
+  b.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      send();
+    }
+  });
+  ["pointerup", "pointerleave", "pointercancel"].forEach((ev) => b.addEventListener(ev, stop));
+  b.addEventListener("contextmenu", (e) => e.preventDefault());
 });
 
 // D-pad keys repeat while held.
@@ -314,16 +464,30 @@ $$("[data-key]").forEach((b) => {
     buzz();
     api(bedroom() ? "/api/bedroom/key" : "/api/tv/key", { key: b.dataset.key }).catch((e) => toast(e.message, true));
   };
-  const stop = () => { clearTimeout(delay); clearInterval(repeat); };
+  const stop = () => { clearTimeout(delay); clearInterval(repeat); delay = 0; repeat = 0; };
   b.addEventListener("pointerdown", (e) => {
     e.preventDefault();
+    stop();
     send();
     if (["up", "down", "left", "right"].includes(b.dataset.key)) {
       delay = setTimeout(() => { repeat = setInterval(send, 160); }, 450);
     }
   });
+  b.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      send();
+    }
+  });
   ["pointerup", "pointerleave", "pointercancel"].forEach((ev) => b.addEventListener(ev, stop));
   b.addEventListener("contextmenu", (e) => e.preventDefault());
+});
+
+const HTTP_URL_RE = /^https?:\/\/\S+$/i;
+
+$("#type-text").addEventListener("input", () => {
+  const isUrl = HTTP_URL_RE.test($("#type-text").value.trim());
+  $("#type-submit").textContent = isUrl ? "Open" : "Send";
 });
 
 $("#type-form").addEventListener("submit", async (e) => {
@@ -331,6 +495,14 @@ $("#type-form").addEventListener("submit", async (e) => {
   const input = $("#type-text");
   const text = input.value.trim();
   if (!text) return;
+  if (HTTP_URL_RE.test(text)) {
+    const path = bedroom() ? "/api/bedroom/link" : "/api/tv/link";
+    if (await act(path, { url: text }, "Opened on the TV")) {
+      input.value = "";
+      $("#type-submit").textContent = "Send";
+    }
+    return;
+  }
   if (await act(bedroom() ? "/api/bedroom/type" : "/api/tv/type", { text }, "Sent to the TV")) input.value = "";
 });
 
@@ -459,18 +631,117 @@ $("#btn-findremote").addEventListener("click", async (e) => {
   }
 });
 
+// --- TV quick controls sheet -------------------------------------------------
+
+let tvVolDrag = false, tvBackDrag = false;
+let tvVolTimer = 0, tvBackTimer = 0;
+
+function renderTvControls() {
+  const tv = (state && state.tv) || {};
+  const on = tv.online && tv.power === "Active";
+  const vol = $("#tv-vol");
+  if (!tvVolDrag && tv.volume != null) vol.value = String(tv.volume);
+  $("#tv-vol-read").textContent = tv.volume != null ? `${tvVolDrag ? vol.value : tv.volume}` : "—";
+
+  const back = $("#tv-back");
+  const hasBack = typeof tv.backlight === "number" && tv.backlight >= 0;
+  if (!tvBackDrag && hasBack) back.value = String(tv.backlight);
+  $("#tv-back-read").textContent = hasBack ? `${tvBackDrag ? back.value : tv.backlight}%` : "—";
+
+  const sleepLeft = Number(tv.sleepLeft || 0);
+  const minsLeft = sleepLeft > 0 ? Math.ceil(sleepLeft / 60) : 0;
+  $("#tv-sleep-note").textContent = minsLeft > 0 ? `Off in ${minsLeft} min` : "";
+  $$("#tv-sleep-chips button").forEach((b) => {
+    b.classList.toggle("on", Number(b.dataset.sleep) === 0 ? minsLeft === 0 : false);
+  });
+  $$("#tv-sound-chips button").forEach((b) => {
+    b.classList.toggle("on", !!tv.soundMode && b.dataset.sound === tv.soundMode);
+  });
+  $("#tv-screen-btn").disabled = !on;
+}
+
+function openTvControls() {
+  buzz();
+  renderTvControls();
+  $("#tv-sheet").hidden = false;
+  refresh();
+}
+
+function closeTvControls() {
+  $("#tv-sheet").hidden = true;
+}
+
+$("#btn-tv-controls").addEventListener("click", openTvControls);
+$("#tv-close").addEventListener("click", closeTvControls);
+$("#tv-sheet").addEventListener("click", (e) => { if (e.target.id === "tv-sheet") closeTvControls(); });
+
+const tvVolEl = $("#tv-vol");
+tvVolEl.addEventListener("pointerdown", () => { tvVolDrag = true; });
+tvVolEl.addEventListener("input", () => {
+  $("#tv-vol-read").textContent = tvVolEl.value;
+  clearTimeout(tvVolTimer);
+  tvVolTimer = setTimeout(() => act("/api/tv", { action: "volume", value: Number(tvVolEl.value) }), 180);
+});
+tvVolEl.addEventListener("change", () => {
+  tvVolDrag = false;
+  clearTimeout(tvVolTimer);
+  act("/api/tv", { action: "volume", value: Number(tvVolEl.value) });
+});
+["pointerup", "pointercancel"].forEach((ev) => tvVolEl.addEventListener(ev, () => { tvVolDrag = false; }));
+
+const tvBackEl = $("#tv-back");
+tvBackEl.addEventListener("pointerdown", () => { tvBackDrag = true; });
+tvBackEl.addEventListener("input", () => {
+  $("#tv-back-read").textContent = `${tvBackEl.value}%`;
+  clearTimeout(tvBackTimer);
+  tvBackTimer = setTimeout(() => act("/api/tv/backlight", { level: Number(tvBackEl.value) }), 220);
+});
+tvBackEl.addEventListener("change", () => {
+  tvBackDrag = false;
+  clearTimeout(tvBackTimer);
+  act("/api/tv/backlight", { level: Number(tvBackEl.value) });
+});
+["pointerup", "pointercancel"].forEach((ev) => tvBackEl.addEventListener(ev, () => { tvBackDrag = false; }));
+
+$("#tv-screen-btn").addEventListener("click", () => act("/api/tv/screen", {}, "Toggled TV screen"));
+$("#tv-sleep-chips").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-sleep]");
+  if (!b) return;
+  const minutes = Number(b.dataset.sleep);
+  act("/api/tv/sleep", { minutes }, minutes ? `Sleep timer: ${minutes} min` : "Sleep timer off");
+});
+$("#tv-pic-chips").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-pic]");
+  if (!b) return;
+  act("/api/tv/picture", { mode: b.dataset.pic }, `Picture: ${b.textContent}`);
+});
+$("#tv-sound-chips").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-sound]");
+  if (!b) return;
+  act("/api/tv/sound", { mode: b.dataset.sound }, `Sound: ${b.textContent}`);
+});
+
 // --- Game Night --------------------------------------------------------------
 
-// Starting stays in the sheet so the progress shows; Back to desk closes it.
-$("#btn-night").addEventListener("click", () => act("/api/gamenight", {}));
+// Starting stays in the sheet so the progress shows; ending closes it.
+$("#btn-night").addEventListener("click", () => {
+  const payload = { room };
+  if (streamApp && (bedroom() || (state && state.gameNight === "stream"))) payload.app = streamApp;
+  act("/api/gamenight", payload);
+});
 $("#btn-party").addEventListener("click", () => act("/api/party", {}));
 $("#btn-desk").addEventListener("click", () => {
   closeGameNight();
-  act("/api/desk", { tvOff: false });
+  act("/api/desk", { tvOff: false, room });
+});
+$("#btn-desk-off").addEventListener("click", () => {
+  closeGameNight();
+  act("/api/desk", { tvOff: true, room });
 });
 
 function openGameNight() {
   buzz();
+  renderGameNight();
   $("#gn-sheet").hidden = false;
 }
 
@@ -509,18 +780,24 @@ function cover(game, cls) {
   return el;
 }
 
-async function loadGames() {
+async function loadGames(fresh = false) {
+  const btn = $("#btn-games-refresh");
+  if (fresh) btn.classList.add("spin");
   try {
-    games = (await api("/api/games")).games || [];
+    games = (await api(fresh ? "/api/games?fresh=1" : "/api/games")).games || [];
+    if (fresh) toast("Games refreshed");
   } catch (e) {
     toast(e.message, true);
+  } finally {
+    btn.classList.remove("spin");
   }
   drawGames();
 }
 
 function drawGames() {
   const q = $("#search").value.trim().toLowerCase();
-  const list = games.filter((g) => !q || g.name.toLowerCase().includes(q));
+  const list = games.filter((g) => (gameFilter === "all" || g.source === gameFilter)
+    && (!q || g.name.toLowerCase().includes(q)));
   const box = $("#games");
   if (!list.length) {
     const p = document.createElement("p");
@@ -540,6 +817,15 @@ function drawGames() {
 }
 
 $("#search").addEventListener("input", drawGames);
+$("#btn-games-refresh").addEventListener("click", () => { buzz(); loadGames(true); });
+$("#game-filters").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-filter]");
+  if (!b) return;
+  buzz();
+  gameFilter = b.dataset.filter;
+  $$("#game-filters button").forEach((x) => x.classList.toggle("active", x === b));
+  drawGames();
+});
 
 let sheetGame = null;
 
@@ -551,6 +837,9 @@ function openSheet(g) {
   $("#sheet-art").replaceWith(art);
   $("#sheet-title").textContent = g.name;
   $("#sheet-source").textContent = g.source;
+  const bedOn = bedroom();
+  $("#sheet-tv").className = bedOn ? "ghost" : "primary";
+  $("#sheet-bedroom").className = bedOn ? "primary" : "ghost";
   $("#sheet").hidden = false;
 }
 
@@ -564,12 +853,69 @@ $("#sheet-cancel").addEventListener("click", closeSheet);
 $("#sheet-tv").addEventListener("click", () => {
   const g = sheetGame;
   closeSheet();
-  act("/api/gamenight", { id: g.id });
+  if (g) act("/api/gamenight", { id: g.id, room: "living" });
+});
+$("#sheet-bedroom").addEventListener("click", () => {
+  const g = sheetGame;
+  closeSheet();
+  if (g) act("/api/gamenight", { id: g.id, room: "bedroom" });
 });
 $("#sheet-desk").addEventListener("click", () => {
   const g = sheetGame;
   closeSheet();
-  act("/api/launch", { id: g.id }, `Launching ${g.name}`);
+  if (g) act("/api/launch", { id: g.id }, `Launching ${g.name}`);
+});
+
+// --- Shared link sheet (PWA Web Share Target) --------------------------------
+
+function checkSharedLink() {
+  const params = new URLSearchParams(location.search);
+  const raw = params.get("share_url") || params.get("share_text") || "";
+  const m = raw.match(/https?:\/\/[^\s]+/i);
+  if (!m) return;
+  pendingShareUrl = m[0];
+  try { history.replaceState(null, "", "/"); } catch { /* ignore */ }
+  $("#share-url").textContent = pendingShareUrl;
+  const bedOn = bedroom();
+  $("#share-living").className = bedOn ? "ghost" : "primary";
+  $("#share-bedroom").className = bedOn ? "primary" : "ghost";
+  $("#share-sheet").hidden = false;
+}
+
+function closeShare() {
+  $("#share-sheet").hidden = true;
+  pendingShareUrl = "";
+}
+
+$("#share-sheet").addEventListener("click", (e) => { if (e.target.id === "share-sheet") closeShare(); });
+$("#share-cancel").addEventListener("click", closeShare);
+$("#share-living").addEventListener("click", () => {
+  const url = pendingShareUrl;
+  closeShare();
+  if (url) act("/api/tv/link", { url }, "Opened in living room");
+});
+$("#share-bedroom").addEventListener("click", () => {
+  const url = pendingShareUrl;
+  closeShare();
+  if (url) act("/api/bedroom/link", { url }, "Opened in bedroom");
+});
+
+$("#btn-logout").addEventListener("click", async () => {
+  buzz();
+  try {
+    await api("/api/logout", {});
+    toast("Signed out");
+  } catch { /* ignore */ }
+  showLogin();
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  if (!$("#share-sheet").hidden) closeShare();
+  else if (!$("#sheet").hidden) closeSheet();
+  else if (!$("#tv-sheet").hidden) closeTvControls();
+  else if (!$("#input-sheet").hidden) closeInputs();
+  else if (!$("#gn-sheet").hidden) closeGameNight();
 });
 
 // --- Peak (QuickPuff) --------------------------------------------------------
@@ -1247,6 +1593,8 @@ $("#lt-saved").addEventListener("click", (e) => {
   const s = peak && ltState();
   if (!b || !s || s.i < 0) return;
   buzz();
+  clearTimeout(ltCycleTimer);
+  ltCycleTimer = 0;
   ltSend({ [`light:${s.i}`]: b.dataset.id, lantern: true }, "/api/peak/light", { index: s.i, id: b.dataset.id });
 });
 
@@ -1280,9 +1628,10 @@ function startApp() {
   $("#login").hidden = true;
   $("#app").hidden = false;
   showRoom();
-  refresh();
+  refresh().then(() => { if (bedroom()) pollBedNP(); });
   loadApps();
   pollPeak();
+  checkSharedLink();
 }
 
 (async () => {

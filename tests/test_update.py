@@ -285,6 +285,15 @@ class Update(unittest.TestCase):
         self.assertIn("Last update:", out)
         self.assertIn("v2: bigger buttons", out)
 
+    def test_bad_bash_syntax_is_held_back(self):
+        before = self.head()
+        bad = self.commit({"bedroom-stream": "#!/bin/bash\nif true; then\n"}, "broken shell script")
+        code, out = self.run_update("check")
+        self.assertEqual(code, 1, out)
+        self.assertIn("bedroom-stream syntax failed", out)
+        self.assertEqual(self.head(), before)
+        self.assertEqual(self.state()["held"]["commit"], bad)
+
 
 if __name__ == "__main__":
     try:

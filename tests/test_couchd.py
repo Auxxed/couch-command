@@ -38,7 +38,7 @@ echo "$*" >> {LOG}
 case "$2" in
   status) echo '{{"online":true,"power":"Active","volume":12,"muted":false,"input":"HDMI_1","inputs":[{{"id":"HDMI_1","label":"Google OTT"}}]}}' ;;
   apps) echo '[{{"name":"SmartTube","pkg":"org.smarttube.stable"}}]' ;;
-  app|input) echo ok ;;
+  app|input|link|sound) echo ok ;;
 esac
 """)
 os.chmod(os.path.join(BIN, "omarchy-shell"), 0o755)
@@ -414,6 +414,114 @@ class Server(WebCase):
 
     def test_config_is_private(self):
         self.assertEqual(os.stat(couchd.CONFIG).st_mode & 0o777, 0o600)
+
+    def test_ps5_on_pc_port_does_not_turn_pc_on_tv(self):
+        cookie = self.login()
+        set_ps5("HDMI_2")
+        calls = []
+        saved = couchd.pc_on_tv, couchd.tv_display_on, couchd.tv_status
+        couchd.pc_on_tv = lambda on, cfg: calls.append(on)
+        couchd.tv_display_on = lambda: True
+        couchd.tv_status = lambda: {"online": True, "power": "Active", "input": "HDMI_1",
+                                    "inputs": [{"id": "HDMI_2", "label": "PS5 Game Console"}]}
+        try:
+            status, body, _ = self.request("POST", "/api/tv/input", {"id": "ps5"}, cookie)
+            self.assertEqual((status, body.get("input")), (200, "HDMI_2"))
+        finally:
+            couchd.pc_on_tv, couchd.tv_display_on, couchd.tv_status = saved
+            set_ps5("")
+        self.assertEqual(calls, [False])
+
+    def test_malformed_json_types_return_400(self):
+        cookie = self.login()
+        for path, body in (
+            ("/api/tv", {"action": "volume", "value": None}),
+            ("/api/tv", {"action": ["up"]}),
+            ("/api/tv/input", {"id": ["pc"]}),
+            ("/api/tv/key", {"key": ["up"]}),
+            ("/api/audio", {"to": ["desk"]}),
+            ("/api/bedroom/tv", {"action": ["up"]}),
+            ("/api/bedroom/key", {"key": ["up"]}),
+        ):
+            status, data, _ = self.request("POST", path, body, cookie)
+            self.assertEqual(status, 400, (path, body))
+            self.assertFalse(data["ok"])
+
+    def test_expired_token_rejected(self):
+        cookie = self.login()
+        raw_token = cookie.split("=", 1)[1]
+        h = couchd.token_hash(raw_token)
+        with couchd._cfg_lock:
+            cfg = couchd.load_config()
+            cfg["tokens"][h]["since"] = int(time.time()) - couchd.TOKEN_AGE - 10
+            couchd.save_config(cfg)
+        self.assertEqual(self.request("GET", "/api/state", cookie=cookie)[0], 401)
+
+    def test_logout_revokes_session(self):
+        cookie = self.login()
+        self.assertEqual(self.request("GET", "/api/state", cookie=cookie)[0], 200)
+        status, body, set_cookie = self.request("POST", "/api/logout", {}, cookie)
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        self.assertIn("Max-Age=0", set_cookie)
+        self.assertEqual(self.request("GET", "/api/state", cookie=cookie)[0], 401)
+
+    def test_devices_cli_lists_and_revokes(self):
+        cookie = self.login()
+        tok = cookie.split("=", 1)[1]
+        prefix = couchd.token_hash(tok)[:8]
+        self.assertEqual(couchd.cmd_devices([]), 0)
+        self.assertEqual(couchd.cmd_devices(["--revoke", prefix]), 0)
+        self.assertEqual(self.request("GET", "/api/state", cookie=cookie)[0], 401)
+        cookie2 = self.login()
+        self.assertEqual(couchd.cmd_devices(["--revoke", "all"]), 0)
+        self.assertEqual(self.request("GET", "/api/state", cookie=cookie2)[0], 401)
+
+    def test_tv_quick_controls_and_link(self):
+        cookie = self.login()
+        open(LOG, "w").close()
+        self.assertEqual(self.request("POST", "/api/tv/link", {"url": "https://youtu.be/dQw4w9WgXcQ"}, cookie)[0], 200)
+        self.assertEqual(self.request("POST", "/api/tv/link", {"url": "javascript:alert(1)"}, cookie)[0], 400)
+        self.assertEqual(self.request("POST", "/api/tv/sleep", {"minutes": 30}, cookie)[0], 200)
+        self.assertEqual(self.request("POST", "/api/tv/sleep", {"minutes": 999}, cookie)[0], 400)
+        self.assertEqual(self.request("POST", "/api/tv/screen", {}, cookie)[0], 200)
+        self.assertEqual(self.request("POST", "/api/tv/backlight", {"level": 65}, cookie)[0], 200)
+        self.assertEqual(self.request("POST", "/api/tv/backlight", {"level": 150}, cookie)[0], 400)
+        self.assertEqual(self.request("POST", "/api/tv/sound", {"mode": "movie"}, cookie)[0], 200)
+        self.assertEqual(self.request("POST", "/api/tv/sound", {"mode": "bogus"}, cookie)[0], 400)
+        with open(LOG) as f:
+            calls = f.read().splitlines()
+        self.assertIn("tv link https://youtu.be/dQw4w9WgXcQ", calls)
+        self.assertIn("tv sleep 30", calls)
+        self.assertIn("tv picture", calls)
+        self.assertIn("tv backlight 65", calls)
+        self.assertIn("tv sound movie", calls)
+
+    def test_tv_picture_route_clears_picture_flag(self):
+        cookie = self.login()
+        open(couchd.PICTURE_FLAG, "w").close()
+        saved = couchd.tv_picture
+        seen = []
+        couchd.tv_picture = lambda mode: (seen.append(mode), True)[1]
+        try:
+            self.assertEqual(self.request("POST", "/api/tv/picture", {"mode": "bogus"}, cookie)[0], 400)
+            self.assertEqual(self.request("POST", "/api/tv/picture", {"mode": "filmMaker"}, cookie)[0], 200)
+        finally:
+            couchd.tv_picture = saved
+            try:
+                os.remove(couchd.PICTURE_FLAG)
+            except FileNotFoundError:
+                pass
+        self.assertEqual(seen, ["filmMaker"])
+        self.assertFalse(os.path.exists(couchd.PICTURE_FLAG))
+
+    def test_dual_stack_server_binds(self):
+        srv = couchd.bind_server(0)
+        try:
+            port = srv.server_address[1]
+            self.assertGreater(port, 0)
+        finally:
+            srv.server_close()
 
 
 # --- Peak: a fake QuickPuff daemon ------------------------------------------------------
@@ -1314,6 +1422,54 @@ exit 0
         self.assertEqual(self.pictures(), ["filmMaker"])
         self.assertFalse(os.path.exists(couchd.PICTURE_FLAG))
 
+    def test_back_to_desk_stream_does_not_hijack_headphones_and_restores_picture_when_stopped(self):
+        open(couchd.PICTURE_FLAG, "w").close()
+        self.set_top("com.limelight/.AppView")
+        audio_calls = []
+        saved = (couchd.off_pc, couchd.tv_display_on, couchd.audio_target, couchd.set_audio,
+                 couchd.set_tv_display, couchd.close_big_picture, couchd.close_party, couchd.switch_input)
+        couchd.off_pc = couchd.close_big_picture = couchd.close_party = lambda: None
+        couchd.tv_display_on = lambda: False
+        couchd.audio_target = lambda: ""  # e.g. USB headphones
+        couchd.set_audio = audio_calls.append
+        couchd.set_tv_display = couchd.switch_input = lambda *a: None
+        try:
+            couchd.back_to_desk({**couchd.DEFAULTS}, False)(lambda s: None)
+        finally:
+            (couchd.off_pc, couchd.tv_display_on, couchd.audio_target, couchd.set_audio,
+             couchd.set_tv_display, couchd.close_big_picture, couchd.close_party, couchd.switch_input) = saved
+        self.assertEqual(audio_calls, [])
+        self.assertEqual(self.pictures(), ["filmMaker"])
+        self.assertFalse(os.path.exists(couchd.PICTURE_FLAG))
+
+    def test_adb_disconnects_offline_device(self):
+        with open(self.adb, "w") as f:
+            f.write(f"""#!/bin/sh
+echo "$*" >> {self.log!r}
+[ "$1" = devices ] && printf 'List of devices attached\\n192.0.2.9:5555\\toffline\\n'
+exit 0
+""")
+        couchd.adb_shell("192.0.2.9", "Streamer", "echo", "ok")
+        calls = self.adb_calls()
+        self.assertIn("disconnect 192.0.2.9:5555", calls)
+        self.assertIn("connect 192.0.2.9:5555", calls)
+        self.assertLess(calls.index("disconnect 192.0.2.9:5555"), calls.index("connect 192.0.2.9:5555"))
+
+    def test_start_moonlight_error_output_fails_fast(self):
+        with open(self.adb, "w") as f:
+            f.write(f"""#!/bin/sh
+echo "$*" >> {self.log!r}
+case "$*" in
+  devices) printf 'List of devices attached\\n192.0.2.9:5555\\tdevice\\n' ;;
+  *"pm path com.limelight"*) echo package:/data/app/com.limelight/base.apk ;;
+  *"am start"*) echo 'Error: Activity class does not exist.' ;;
+esac
+exit 0
+""")
+        with self.assertRaises(RuntimeError) as e:
+            couchd.start_moonlight("Steam")
+        self.assertIn("couldn't start Moonlight", str(e.exception))
+
     def test_route_picks_streaming_by_default(self):
         cookie = self.login()
         picked = []
@@ -1330,6 +1486,61 @@ exit 0
         self.assertEqual(picked, ["stream"])
         state = self.request("GET", "/api/state", cookie=cookie)[1]
         self.assertEqual((state["gameNight"], state["stream"]), ("stream", False))
+        self.assertEqual(state["streamApps"], ["Steam", "Desktop"])
+
+    def test_bedroom_stream_night_and_end_stream(self):
+        bed_dir = os.path.join(self.dir, "bed-state")
+        os.makedirs(bed_dir, exist_ok=True)
+        with open(os.path.join(bed_dir, "atv.json"), "w") as f:
+            json.dump({"host": "192.0.2.11"}, f)
+        with open(self.adb, "w") as f:
+            f.write(f"""#!/bin/sh
+echo "$*" >> {self.log!r}
+case "$*" in
+  devices) printf 'List of devices attached\\n192.0.2.9:5555\\tdevice\\n192.0.2.11:5555\\tdevice\\n' ;;
+  *"pm path com.limelight"*) echo package:/data/app/com.limelight/base.apk ;;
+esac
+exit 0
+""")
+        self.screens.append("BEDROOM")
+        power_calls = []
+        saved = couchd.BEDROOM_STATE, couchd.bedroom_power, couchd.set_audio, couchd.set_tv_display
+        couchd.BEDROOM_STATE = bed_dir
+        couchd.bedroom_power = lambda cfg, act: power_calls.append(act) or act
+        couchd.set_audio = lambda *a: self.fail("bedroom stream touched living-room audio")
+        couchd.set_tv_display = lambda *a: self.fail("bedroom stream touched living-room display")
+        try:
+            steps = []
+            couchd.bedroom_stream_night({**couchd.DEFAULTS}, None, "Desktop")(steps.append)
+            self.assertEqual(power_calls, ["on"])
+            self.assertEqual(couchd.stream_room(), "bedroom")
+            starts = [c for c in self.adb_calls() if "ShortcutTrampoline" in c]
+            self.assertEqual(len(starts), 1)
+            self.assertIn("-s 192.0.2.11:5555", starts[0])
+            self.assertIn("Desktop", starts[0])
+            couchd.back_to_desk({**couchd.DEFAULTS}, True, "bedroom")(lambda s: None)
+            self.assertEqual(power_calls, ["on", "off"])
+            self.assertIn("-s 192.0.2.11:5555 shell input keyevent KEYCODE_HOME", self.adb_calls())
+            self.assertEqual(couchd.stream_room(is_streaming=True), "")
+        finally:
+            couchd.BEDROOM_STATE, couchd.bedroom_power, couchd.set_audio, couchd.set_tv_display = saved
+            couchd.clear_stream_room()
+
+    def test_route_gamenight_bedroom_and_validation(self):
+        cookie = self.login()
+        picked = []
+        saved = couchd.bedroom_stream_night
+        couchd.bedroom_stream_night = lambda cfg, game, app=None: (picked.append(("bedroom", app)), lambda step: None)[1]
+        try:
+            self.assertEqual(self.request("POST", "/api/gamenight", {"room": "garage"}, cookie)[0], 400)
+            self.assertEqual(self.request("POST", "/api/gamenight", {"room": "bedroom", "app": "bad;app"}, cookie)[0], 400)
+            self.assertEqual(self.request("POST", "/api/gamenight", {"room": "bedroom", "app": "Desktop"}, cookie)[0], 200)
+            wait = time.monotonic() + 3
+            while couchd.JOB.snapshot()["running"] and time.monotonic() < wait:
+                time.sleep(0.05)
+        finally:
+            couchd.bedroom_stream_night = saved
+        self.assertEqual(picked, [("bedroom", "Desktop")])
 
 
 class Bedroom(WebCase):
@@ -1455,6 +1666,16 @@ class Bedroom(WebCase):
     def test_typing(self):
         self.assertEqual(self.post("/api/bedroom/type", {"text": "star wars"})[0], 200)
         self.assertEqual(self.onn_log(1), ["adb text star wars"])
+
+    def test_bedroom_link_and_nowplaying(self):
+        self.assertEqual(self.post("/api/bedroom/link", {"url": "https://youtu.be/abc123"})[0], 200)
+        self.assertEqual(self.post("/api/bedroom/link", {"url": "file:///etc/passwd"})[0], 400)
+        self.assertEqual(self.onn_log(1), ["adb open https://youtu.be/abc123"])
+        couchd._onn_np["at"] = 0.0
+        status, body, _ = self.request("GET", "/api/bedroom/nowplaying", cookie=self.cookie)
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        self.assertIn("nowPlaying", body)
 
     def test_needs_sign_in(self):
         self.assertEqual(self.request("GET", "/api/bedroom")[0], 401)

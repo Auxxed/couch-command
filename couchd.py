@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Couch Command: a phone remote for the living room. Standard library only.
 
-  couchd.py serve [--port N]   run the web server (default port 8787)
-  couchd.py pin                show the PINs that sign in
-  couchd.py pin --new          new PIN; drops extra PINs, signs every phone out
-  couchd.py pin --add NNNN     also accept NNNN
-  couchd.py pin --remove NNNN  stop accepting an extra PIN
+  couchd.py serve [--port N]         run the web server (default port 8787)
+  couchd.py pin                      show the PINs that sign in
+  couchd.py pin --new                new PIN; drops extra PINs, signs every phone out
+  couchd.py pin --add NNNN           also accept NNNN
+  couchd.py pin --remove NNNN        stop accepting an extra PIN
+  couchd.py devices                  list signed-in devices
+  couchd.py devices --revoke ID|all  sign out one device (hash prefix) or all devices
 
 TV and Streamer control go through the auxxed.tvremote bar plugin
 (`omarchy-shell tv ...`), so there is one connection to each device.
@@ -17,6 +19,7 @@ State lives in $XDG_STATE_HOME/couch-command/config.json.
 """
 
 import base64
+import copy
 import hashlib
 import hmac
 import http.client
@@ -73,6 +76,9 @@ DEFAULTS = {"pc_input": "HDMI_2", "streamer_input": "HDMI_1", "ps5_input": "",
 # The LG names an HDMI input after the device on it (over HDMI-CEC): "PS5", "PlayStation 5".
 PS5_LABEL = re.compile(r"\bps ?5\b|playstation", re.I)
 KEYS = {"up", "down", "left", "right", "ok", "back", "home", "settings", "playpause", "next", "previous"}
+TV_SOUND_MODES = ("aiSoundPlus", "standard", "movie", "news", "sports", "music", "game")
+TV_PICTURE_MODES = ("vivid", "normal", "eco", "cinema", "sports", "game", "filmMaker", "expert1", "expert2")
+HTTP_URL = re.compile(r"https?://[\x21-\x7e]{1,500}")
 NOT_GAMES = re.compile(r"^(Proton|Steam Linux Runtime|Steamworks Common|SteamVR)|Redistributable", re.I)
 COOKIE = "cc_token"
 TOKEN_AGE = 365 * 24 * 3600
@@ -81,10 +87,16 @@ TOKEN_AGE = 365 * 24 * 3600
 # --- config -----------------------------------------------------------------------------
 
 _cfg_lock = threading.Lock()
+_cfg_cache = {"key": None, "cfg": None}
 
 
 def load_config():
+    stat_key = None
     try:
+        st = os.stat(CONFIG)
+        stat_key = (CONFIG, st.st_ino, st.st_mtime_ns, st.st_size)
+        if _cfg_cache["key"] == stat_key and _cfg_cache["cfg"] is not None:
+            return copy.deepcopy(_cfg_cache["cfg"])
         with open(CONFIG) as f:
             cfg = json.load(f)
     except (OSError, ValueError):
@@ -105,16 +117,33 @@ def load_config():
             changed = True
     if changed:
         save_config(cfg)
+    elif stat_key is not None:
+        _cfg_cache["key"] = stat_key
+        _cfg_cache["cfg"] = copy.deepcopy(cfg)
     return cfg
 
 
 def save_config(cfg):
     os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
-    tmp = CONFIG + ".tmp"
+    tmp = f"{CONFIG}.{os.getpid()}.{threading.get_ident()}.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(cfg, f, indent=2)
-    os.replace(tmp, CONFIG)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(cfg, f, indent=2)
+        os.replace(tmp, CONFIG)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    try:
+        st = os.stat(CONFIG)
+        _cfg_cache["key"] = (CONFIG, st.st_ino, st.st_mtime_ns, st.st_size)
+        _cfg_cache["cfg"] = copy.deepcopy(cfg)
+    except OSError:
+        _cfg_cache["key"] = None
+        _cfg_cache["cfg"] = None
 
 
 def all_pins(cfg):
@@ -280,6 +309,7 @@ def tv_direct_status():
 
 # Last TV input the watcher knows about. Scenes that put the TV on the PC set it
 # right away, so a quick switch back is not missed between two looks.
+_watch_lock = threading.Lock()
 _watch = {"last": "", "pc_at": 0.0}
 # A Streamer that was asleep wakes when picked and, seconds later, claims the TV
 # over HDMI-CEC. If that lands right after we put the TV on the PC, take it back.
@@ -287,14 +317,16 @@ CEC_GRACE = 8
 
 
 def on_pc(cfg):
-    _watch["last"] = cfg["pc_input"]
-    _watch["pc_at"] = time.monotonic()
+    with _watch_lock:
+        _watch["last"] = cfg["pc_input"]
+        _watch["pc_at"] = time.monotonic()
 
 
 def off_pc():
     """The user picked the Streamer through us; the watcher has nothing to do."""
-    _watch["last"] = ""
-    _watch["pc_at"] = 0.0
+    with _watch_lock:
+        _watch["last"] = ""
+        _watch["pc_at"] = 0.0
 
 
 def watch_input():
@@ -305,32 +337,38 @@ def watch_input():
         if JOB.snapshot()["running"]:
             continue
         if not tv_display_on():
-            _watch["last"] = ""
+            with _watch_lock:
+                _watch["last"] = ""
             continue
         status = tv_direct_status()
         current = status.get("input", "") if status.get("online") else ""
         with _cfg_lock:
             cfg = load_config()
+        with _watch_lock:
+            last, pc_at = _watch["last"], _watch["pc_at"]
         left_for = {cfg["streamer_input"]: "Streamer"}
-        if _watch["last"] == cfg["pc_input"] and current and current != cfg["streamer_input"]:
+        if last == cfg["pc_input"] and current and current != cfg["streamer_input"]:
             ps5 = ps5_input(cfg, status)
             if ps5 and ps5 != cfg["pc_input"]:
                 left_for[ps5] = "PS5"
-        if _watch["last"] == cfg["pc_input"] and current in left_for:
-            if time.monotonic() - _watch["pc_at"] < CEC_GRACE:
+        if last == cfg["pc_input"] and current in left_for:
+            if time.monotonic() - pc_at < CEC_GRACE:
                 print(f"{left_for[current]} grabbed the TV right after we picked the PC: back to the PC", flush=True)
-                _watch["pc_at"] = 0.0  # only once, so a real switch still wins
+                with _watch_lock:
+                    _watch["pc_at"] = 0.0  # only once, so a real switch still wins
                 try:
                     switch_input(cfg["pc_input"])
                 except RuntimeError as e:
                     print(f"could not switch back: {e}", flush=True)
                 continue
             print(f"TV went to the {left_for[current]}: PC off the TV", flush=True)
-            _watch["last"] = ""
+            with _watch_lock:
+                _watch["last"] = ""
             pc_on_tv(False, cfg)
             continue
         if current:
-            _watch["last"] = current
+            with _watch_lock:
+                _watch["last"] = current
 
 
 def focus_tv():
@@ -486,15 +524,19 @@ def lutris_games():
     return out
 
 
+_games_lock = threading.Lock()
 _games_cache = {"at": 0.0, "games": []}
 
 
 def all_games(fresh=False):
-    if fresh or time.monotonic() - _games_cache["at"] > 30:
-        games = steam_games() + lutris_games()
-        games.sort(key=lambda g: (-g["played"], g["name"].lower()))
+    with _games_lock:
+        if not fresh and time.monotonic() - _games_cache["at"] <= 30:
+            return list(_games_cache["games"])
+    games = steam_games() + lutris_games()
+    games.sort(key=lambda g: (-g["played"], g["name"].lower()))
+    with _games_lock:
         _games_cache.update(at=time.monotonic(), games=games)
-    return _games_cache["games"]
+        return list(games)
 
 
 def find_game(gid):
@@ -633,7 +675,23 @@ SUNSHINE_ASSETS = "/usr/share/sunshine"
 SUNSHINE_API = "https://localhost:47990"
 SUNSHINE_LOGIN = os.path.join(STATE_DIR, "sunshine.json")   # the web UI login, {"user", "password"}
 STREAM_SCREEN = "BEDROOM"   # bedroom-stream's virtual screen: exists only while a stream is set up
+STREAM_ROOM_FLAG = os.path.join(STATE_DIR, "stream-room")
 MOONLIGHT = "com.limelight"
+
+
+def sunshine_apps():
+    """Names of apps configured in Sunshine's apps.json (e.g. ['Steam', 'Desktop'])."""
+    try:
+        with open(os.path.join(SUNSHINE_DIR, "apps.json")) as f:
+            apps = json.load(f).get("apps") or []
+    except (OSError, ValueError, AttributeError):
+        return []
+    out = []
+    for app in apps:
+        name = app.get("name") if isinstance(app, dict) else None
+        if isinstance(name, str) and re.fullmatch(r"[\w .\-]{1,40}", name) and name not in out:
+            out.append(name)
+    return out
 
 
 def sunshine_uuid():
@@ -724,37 +782,75 @@ def streaming():
         return False
 
 
-def start_moonlight(app):
-    """Moonlight on the Streamer, straight into `app` on this PC (resumes it if it runs)."""
-    if not re.fullmatch(r"[\w .\-]{1,40}", app):
+def stream_room(is_streaming=None):
+    """Which room owns the active stream ('living', 'bedroom', or '')."""
+    if is_streaming is None:
+        is_streaming = streaming()
+    if not is_streaming:
+        clear_stream_room()
+        return ""
+    try:
+        with open(STREAM_ROOM_FLAG) as f:
+            val = f.read().strip()
+        return val if val in ("living", "bedroom") else ""
+    except OSError:
+        return ""
+
+
+def set_stream_room(room):
+    if room not in ("living", "bedroom"):
+        return
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    with open(STREAM_ROOM_FLAG, "w") as f:
+        f.write(room)
+
+
+def clear_stream_room():
+    try:
+        os.remove(STREAM_ROOM_FLAG)
+    except FileNotFoundError:
+        pass
+
+
+def start_moonlight(app, host=None, name="Streamer"):
+    """Moonlight on a Google TV box (Streamer or bedroom onn), straight into `app` on this PC."""
+    if not isinstance(app, str) or not re.fullmatch(r"[\w .\-]{1,40}", app):
         raise ValueError("bad Sunshine app name")
     uuid, app_id = sunshine_uuid(), sunshine_app_id(app)
     if not uuid:
         raise RuntimeError("Sunshine hasn't run on this PC yet")
     if not app_id:
         raise RuntimeError(f"Sunshine has no app called {app}")
-    host = streamer_host()
-    if "package:" not in adb_shell(host, "Streamer", "pm", "path", MOONLIGHT):
-        raise RuntimeError("Moonlight isn't installed on the Streamer")
-    adb_shell(host, "Streamer", "input", "keyevent", "KEYCODE_WAKEUP")
-    adb_shell(host, "Streamer", "am", "start", "-n", f"{MOONLIGHT}/.ShortcutTrampoline",
-              "--es", "UUID", uuid, "--es", "AppName", "'" + app + "'", "--es", "AppId", app_id)
+    if host is None:
+        host = streamer_host()
+    if "package:" not in adb_shell(host, name, "pm", "path", MOONLIGHT):
+        raise RuntimeError(f"Moonlight isn't installed on the {name}")
+    adb_shell(host, name, "input", "keyevent", "KEYCODE_WAKEUP")
+    out = adb_shell(host, name, "am", "start", "-n", f"{MOONLIGHT}/.ShortcutTrampoline",
+                    "--es", "UUID", uuid, "--es", "AppName", "'" + app + "'", "--es", "AppId", app_id)
+    if re.search(r"(?:^|\n)Error\b|Exception", out):
+        raise RuntimeError(f"couldn't start Moonlight on the {name} ({out.splitlines()[0][:120]})")
 
 
-def end_stream(cfg):
+def end_stream(cfg, room=None):
     """Quit the streamed app in Sunshine: its undo (bedroom-stream stop) closes Big Picture
-    and takes the virtual screen away. The films picture goes back while Moonlight's menu is
-    still in front, then the Streamer goes back to its home screen."""
+    and takes the virtual screen away. For the living room, puts the films picture back while
+    Moonlight's menu is still in front, then sends Home to whichever box was streaming."""
+    owner = room if room in ("living", "bedroom") else (stream_room(is_streaming=True) or "living")
     try:
         sunshine("/api/apps/close")
     except RuntimeError:
         pass  # bedroom-stream's watcher still cleans up once the stream is gone a while
-    if os.path.exists(PICTURE_FLAG):
+    if owner == "living" and os.path.exists(PICTURE_FLAG):
         wait_for(lambda: restore_picture(cfg), 6, 1)
     try:
-        adb_shell(streamer_host(), "Streamer", "input", "keyevent", "KEYCODE_HOME")
+        if owner == "bedroom":
+            adb_shell(onn_host(), "bedroom onn", "input", "keyevent", "KEYCODE_HOME")
+        else:
+            adb_shell(streamer_host(), "Streamer", "input", "keyevent", "KEYCODE_HOME")
     except RuntimeError:
         pass
+    clear_stream_room()
 
 
 # The TV's picture during a stream. The Streamer's input keeps FILMMAKER MODE for films (set
@@ -824,12 +920,12 @@ def watch_picture(cfg):
         try:
             blind = 0
             while os.path.exists(PICTURE_FLAG):
-                time.sleep(2)
+                time.sleep(1)
                 top = streamer_top()
                 if not os.path.exists(PICTURE_FLAG):
                     break   # put back meanwhile (end_stream)
                 blind = 0 if top else blind + 1
-                if blind > 150:
+                if blind > 300:
                     break   # Streamer unreachable ~5 min (asleep): the next stream's end catches up
                 if not top or top == f"{MOONLIGHT}/.Game":
                     continue
@@ -846,8 +942,14 @@ def watch_picture(cfg):
     threading.Thread(target=work, daemon=True).start()
 
 
-def stream_night(cfg, game):
+def stream_night(cfg, game, app=None):
+    target_app = app or cfg.get("stream_app") or "Steam"
+
     def scene(step):
+        if streaming() and stream_room(is_streaming=True) == "bedroom":
+            step("Moving stream from bedroom")
+            end_stream(cfg, room="bedroom")
+            wait_for(lambda: not streaming(), 10, 0.5)
         step("Waking the TV")
         status = tv_status()
         if not status.get("online") or status.get("power") != "Active":
@@ -857,12 +959,39 @@ def stream_night(cfg, game):
         step("Switching the TV to the Streamer")
         switch_input(cfg["streamer_input"])
         step("Starting the stream")
-        start_moonlight(cfg.get("stream_app") or "Steam")
+        start_moonlight(target_app)
         if not wait_for(streaming, 30, 1):
             raise RuntimeError("the stream didn't start; is Moonlight on the Streamer paired with Sunshine?")
+        set_stream_room("living")
         if cfg.get("stream_picture") and cfg.get("movie_picture"):
             step("Game picture on the TV")
             game_picture(cfg)
+        if game:
+            step(f"Launching {game['name']}")
+            time.sleep(2)   # Big Picture first; bedroom-stream's watcher moves the game onto the stream
+            detach(game["launch"])
+        time.sleep(1)
+    return scene
+
+
+def bedroom_stream_night(cfg, game, app=None):
+    target_app = app or cfg.get("stream_app") or "Steam"
+
+    def scene(step):
+        if streaming() and stream_room(is_streaming=True) == "living":
+            step("Moving stream from living room")
+            end_stream(cfg, room="living")
+            wait_for(lambda: not streaming(), 10, 0.5)
+        step("Waking the bedroom TV")
+        try:
+            bedroom_power(cfg, "on")
+        except RuntimeError:
+            pass  # start_moonlight also sends KEYCODE_WAKEUP over adb
+        step("Starting the stream")
+        start_moonlight(target_app, host=onn_host(), name="bedroom onn")
+        if not wait_for(streaming, 30, 1):
+            raise RuntimeError("the stream didn't start; is Moonlight on the bedroom onn paired with Sunshine?")
+        set_stream_room("bedroom")
         if game:
             step(f"Launching {game['name']}")
             time.sleep(2)   # Big Picture first; bedroom-stream's watcher moves the game onto the stream
@@ -920,22 +1049,35 @@ def party_night(cfg):
     return scene
 
 
-def back_to_desk(cfg, tv_off):
+def back_to_desk(cfg, tv_off, room="living"):
     def scene(step):
+        if room == "bedroom":
+            if streaming():
+                step("Ending the stream")
+                end_stream(cfg, room="bedroom")
+            if tv_off:
+                step("Turning the bedroom TV off")
+                bedroom_power(cfg, "off")
+            return
         if streaming():
             step("Ending the stream")
             end_stream(cfg)
+        elif os.path.exists(PICTURE_FLAG):
+            restore_picture(cfg)
         off_pc()
-        step("Moving sound to the desk")
-        set_audio("desk")
-        step("Turning off the TV display")
-        set_tv_display(False)
+        display_was_on = tv_display_on()
+        if display_was_on or audio_target() == "tv":
+            step("Moving sound to the desk")
+            set_audio("desk")
+        if display_was_on or os.path.exists(TV_FLAG):
+            step("Turning off the TV display")
+            set_tv_display(False)
         close_big_picture()
         close_party()
         if tv_off:
             step("Turning the TV off")
             tv("off")
-        elif tv_status().get("online"):
+        elif tv_status().get("online") and (display_was_on or tv_status().get("input") != cfg["streamer_input"]):
             step("Switching the TV to the Streamer")
             switch_input(cfg["streamer_input"])
     return scene
@@ -1556,6 +1698,8 @@ def adb_shell(host, name, *args, timeout=10):
     target = f"{host}:5555"
     ok, out = run([adb, "devices"])
     if not re.search(rf"^{re.escape(target)}\s+device$", out, re.M):
+        if re.search(rf"^{re.escape(target)}\s+offline$", out, re.M):
+            run([adb, "disconnect", target], timeout=4)
         run([adb, "connect", target], timeout=6)
     ok, out = run([adb, "-s", target, "shell", *args], timeout)
     if not ok:
@@ -1575,21 +1719,24 @@ def find_remote():
     adb_shell(streamer_host(), "Streamer", "input", "keyevent", "KEYCODE_PAIRING")
 
 
+_onn_apps_lock = threading.Lock()
 _onn_apps = {"at": 0.0, "apps": []}
 
 
 def onn_apps(fresh=False):
     """Apps on the onn's home screen (TV launcher entries), named, sorted."""
-    if not fresh and _onn_apps["apps"] and time.monotonic() - _onn_apps["at"] < 600:
-        return _onn_apps["apps"]
+    with _onn_apps_lock:
+        if not fresh and _onn_apps["apps"] and time.monotonic() - _onn_apps["at"] < 600:
+            return list(_onn_apps["apps"])
     out = onn_shell("cmd", "package", "query-activities", "--brief", "-a", "android.intent.action.MAIN",
                     "-c", "android.intent.category.LEANBACK_LAUNCHER")
     pkgs = sorted({line.strip().split("/")[0] for line in out.splitlines()
                    if re.fullmatch(r"\s*[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+\s*", line)})
     apps = sorted(({"name": app_name(p), "pkg": p} for p in pkgs if not HIDDEN_APPS.match(p)),
                   key=lambda a: a["name"].lower())
-    _onn_apps.update(at=time.monotonic(), apps=apps)
-    return apps
+    with _onn_apps_lock:
+        _onn_apps.update(at=time.monotonic(), apps=apps)
+        return list(apps)
 
 
 # Roku TV over ECP
@@ -1629,14 +1776,16 @@ def roku_find(serial):
     return ""
 
 
+_roku_lock = threading.Lock()
 _roku = {"at": 0.0, "searched": 0.0, "status": {}}
 
 
 def roku_status(cfg, max_age=1.5):
     """Power and what the TV shows. A host that stops answering is looked for again
     (SSDP, at most once a minute) by the serial number saved on first contact."""
-    if time.monotonic() - _roku["at"] < max_age:
-        return _roku["status"]
+    with _roku_lock:
+        if time.monotonic() - _roku["at"] < max_age:
+            return dict(_roku["status"])
     host = cfg.get("roku_host", "")
     status = {"online": False}
     try:
@@ -1644,8 +1793,13 @@ def roku_status(cfg, max_age=1.5):
         _, app = roku_call(host, "GET", "/query/active-app")
     except (OSError, http.client.HTTPException):
         info = ""
-        if cfg.get("roku_serial") and time.monotonic() - _roku["searched"] > 60:
-            _roku["searched"] = time.monotonic()
+        should_search = False
+        if cfg.get("roku_serial"):
+            with _roku_lock:
+                if time.monotonic() - _roku["searched"] > 60:
+                    _roku["searched"] = time.monotonic()
+                    should_search = True
+        if should_search:
             found = roku_find(cfg["roku_serial"])
             if found and found != host:
                 with _cfg_lock:
@@ -1668,8 +1822,9 @@ def roku_status(cfg, max_age=1.5):
                 fresh = load_config()
                 fresh["roku_serial"] = serial
                 save_config(fresh)
-    _roku.update(at=time.monotonic(), status=status)
-    return status
+    with _roku_lock:
+        _roku.update(at=time.monotonic(), status=status)
+    return dict(status)
 
 
 def roku_key(cfg, key):
@@ -1706,12 +1861,35 @@ def learn_onn_input(cfg, tv_state):
         cfg["bedroom_input"] = app
 
 
+_onn_np_lock = threading.Lock()
+_onn_np = {"at": 0.0, "data": {}}
+
+
+def onn_now_playing():
+    """What's playing on the bedroom onn over adb (cached 5 s)."""
+    with _onn_np_lock:
+        if time.monotonic() - _onn_np["at"] < 5:
+            return dict(_onn_np["data"])
+    try:
+        res = onn_bridge("nowplaying", timeout=4)
+        data = {k: str(res.get(k) or "") for k in ("app", "state", "title", "artist")} if res.get("app") else {}
+        if data:
+            data["appName"] = app_name(data["app"])
+    except RuntimeError:
+        data = {}
+    with _onn_np_lock:
+        _onn_np.update(at=time.monotonic(), data=data)
+    return dict(data)
+
+
 def bedroom_state(cfg):
     tv_state = dict(roku_status(cfg))
     learn_onn_input(cfg, tv_state)
     onn = ONN.status()
     tv_state["onOnn"] = bool(tv_state.get("app")) and tv_state.get("app") == cfg.get("bedroom_input")
-    return {"onn": onn, "tv": tv_state}
+    is_streaming = streaming()
+    return {"onn": onn, "tv": tv_state, "stream": is_streaming, "streamRoom": stream_room(is_streaming),
+            "streamApps": sunshine_apps(), "job": JOB.snapshot()}
 
 
 def bedroom_power(cfg, action):
@@ -1816,6 +1994,12 @@ def bedroom_route(path, data):
             except RuntimeError:
                 ONN.send({"op": "text", "text": text})  # typing over the remote protocol
         return {}
+    if path == "/api/bedroom/link":
+        url = data.get("url")
+        if not isinstance(url, str) or not HTTP_URL.fullmatch(url):
+            raise ValueError("only http and https links open on the bedroom TV")
+        res = onn_bridge("open", url)
+        return {"app": str(res.get("app") or "")}
     return None
 
 
@@ -1915,19 +2099,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     # auth
 
-    def authed(self):
+    def cookie_token(self):
         cookies = self.headers.get("Cookie", "")
         m = re.search(rf"(?:^|;\s*){COOKIE}=([0-9a-f]{{64}})", cookies)
-        if not m:
+        return m.group(1) if m else ""
+
+    def authed(self):
+        tok = self.cookie_token()
+        if not tok:
             return False
-        h = token_hash(m.group(1))
+        h = token_hash(tok)
         with _cfg_lock:
             tokens = load_config()["tokens"]
-        return any(hmac.compare_digest(h, k) for k in tokens)
+        now = time.time()
+        matched = None
+        for k, meta in tokens.items():
+            if isinstance(k, str) and hmac.compare_digest(h, k):
+                matched = meta
+        if matched is None:
+            return False
+        since = matched.get("since") if isinstance(matched, dict) else None
+        if isinstance(since, (int, float)) and now - since > TOKEN_AGE:
+            return False
+        return True
 
     def body(self):
         # Always consume the body first so a rejected request never leaves bytes
         # on the keep-alive connection to be parsed as the next request.
+        if self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+            raise ValueError("Transfer-Encoding not supported")
         try:
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
@@ -1975,12 +2176,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/api/peak":
             return self.json({"ok": True, "peak": peak_card()})
         if path == "/api/games":
-            games = [{k: g[k] for k in ("id", "name", "source")} | {"art": bool(g["art"])} for g in all_games()]
+            fresh = "fresh" in urllib.parse.urlsplit(self.path).query
+            games = [{k: g[k] for k in ("id", "name", "source")} | {"art": bool(g["art"])} for g in all_games(fresh=fresh)]
             return self.json({"ok": True, "games": games})
         if path == "/api/bedroom":
             with _cfg_lock:
                 cfg = load_config()
             return self.json({"ok": True, **bedroom_state(cfg)})
+        if path == "/api/bedroom/nowplaying":
+            return self.json({"ok": True, "nowPlaying": onn_now_playing()})
         if path == "/api/bedroom/apps":
             try:
                 return self.json({"ok": True, "apps": onn_apps("fresh" in urllib.parse.urlsplit(self.path).query)})
@@ -1996,8 +2200,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             g = find_game(m.group(1))
             if not g or not g["art"]:
                 return self.error(404, "no art")
-            with open(g["art"], "rb") as f:
-                data = f.read()
+            try:
+                with open(g["art"], "rb") as f:
+                    data = f.read()
+            except OSError:
+                return self.error(404, "no art")
             return self.send(200, data, mimetypes.guess_type(g["art"])[0] or "image/jpeg",
                              headers=[("Cache-Control", "private, max-age=86400")])
         self.error(404, "not found")
@@ -2017,9 +2224,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.login(data)
         if not self.authed():
             return self.error(401, "sign in first")
+        if path == "/api/logout":
+            return self.logout()
         try:
             result = self.action(path, data)
-        except (RuntimeError, ValueError, KeyError) as e:
+        except (RuntimeError, ValueError, KeyError, TypeError) as e:
             return self.error(400, str(e))
         if result is None:
             return self.error(404, "not found")
@@ -2044,12 +2253,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
         cookie = f"{COOKIE}={token}; Max-Age={TOKEN_AGE}; Path=/; HttpOnly; SameSite=Strict"
         self.json({"ok": True}, headers=[("Set-Cookie", cookie)])
 
+    def logout(self):
+        tok = self.cookie_token()
+        if tok:
+            h = token_hash(tok)
+            with _cfg_lock:
+                cfg = load_config()
+                if cfg["tokens"].pop(h, None) is not None:
+                    save_config(cfg)
+        cookie = f"{COOKIE}=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"
+        self.json({"ok": True}, headers=[("Set-Cookie", cookie)])
+
     def state(self):
         with _cfg_lock:
             cfg = load_config()
         tv = tv_status()
+        is_streaming = streaming()
         return {"ok": True, "tv": tv, "tvDisplay": tv_display_on(), "audio": audio_target(),
-                "stream": streaming(), "gameNight": cfg.get("game_night", "stream"),
+                "stream": is_streaming, "streamRoom": stream_room(is_streaming),
+                "streamApps": sunshine_apps(), "gameNight": cfg.get("game_night", "stream"),
                 "inputs": {"pc": cfg["pc_input"], "streamer": cfg["streamer_input"], "ps5": ps5_input(cfg, tv)},
                 "job": JOB.snapshot()}
 
@@ -2075,19 +2297,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     raise ValueError("bad input")
                 switch_input(target)
                 return {"input": target}
-            if data.get("id") == "ps5":
+            raw_id = data.get("id")
+            if raw_id == "ps5":
                 target = ps5_input(cfg)
                 if not target:
                     raise ValueError("Can't find the PS5 on the TV's inputs yet. Turn the PS5 on once "
                                      "so the TV names its input, or set ps5_input in config.json")
+            elif isinstance(raw_id, str):
+                target = {"pc": cfg["pc_input"], "streamer": cfg["streamer_input"]}.get(raw_id, raw_id)
             else:
-                target = {"pc": cfg["pc_input"], "streamer": cfg["streamer_input"]}.get(data.get("id"), data.get("id"))
+                raise ValueError("bad input")
             if not re.fullmatch(r"[A-Za-z0-9_.\-]{1,64}", str(target or "")):
                 raise ValueError("bad input")
-            if target == cfg["pc_input"]:
+            if raw_id != "ps5" and target == cfg["pc_input"]:
                 pc_on_tv(True, cfg)  # display + sound, then makes sure the TV shows the PC
                 return {"input": target}
-            leaving_pc = target == cfg["streamer_input"] or data.get("id") == "ps5"
+            leaving_pc = target == cfg["streamer_input"] or raw_id == "ps5"
             if leaving_pc:
                 off_pc()
             switch_input(target)
@@ -2113,6 +2338,49 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if text:
                 tv("type", text)
             return {}
+        if path == "/api/tv/link":
+            url = data.get("url")
+            if not isinstance(url, str) or not HTTP_URL.fullmatch(url):
+                raise ValueError("only http and https links open on the TV")
+            result = tv("link", url)
+            if result != "ok":
+                raise RuntimeError(result or "could not open the link")
+            return {}
+        if path == "/api/tv/sleep":
+            minutes = data.get("minutes")
+            if type(minutes) is not int or not 0 <= minutes <= 240:
+                raise ValueError("sleep timer is 0 to 240 minutes")
+            tv("sleep", minutes)
+            return {"minutes": minutes}
+        if path == "/api/tv/screen":
+            tv("picture")
+            return {}
+        if path == "/api/tv/backlight":
+            level = data.get("level")
+            if type(level) is not int or not 0 <= level <= 100:
+                raise ValueError("backlight is 0 to 100")
+            tv("backlight", level)
+            return {"backlight": level}
+        if path == "/api/tv/sound":
+            mode = data.get("mode")
+            if not isinstance(mode, str) or mode not in TV_SOUND_MODES:
+                raise ValueError("unknown sound mode")
+            result = tv("sound", mode)
+            if result != "ok":
+                raise RuntimeError(result or "could not set sound mode")
+            return {"soundMode": mode}
+        if path == "/api/tv/picture":
+            mode = data.get("mode")
+            if not isinstance(mode, str) or mode not in TV_PICTURE_MODES:
+                raise ValueError("unknown picture mode")
+            if not tv_picture(mode):
+                raise RuntimeError("could not set picture mode")
+            if mode == (cfg.get("movie_picture") or "filmMaker") and os.path.exists(PICTURE_FLAG):
+                try:
+                    os.remove(PICTURE_FLAG)
+                except FileNotFoundError:
+                    pass
+            return {"pictureMode": mode}
         if path == "/api/display":
             set_tv_display(bool(data.get("tv")))
             return {"tvDisplay": tv_display_on()}
@@ -2136,8 +2404,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 game = find_game(str(data["id"]))
                 if not game:
                     raise ValueError("no such game")
-            night = stream_night if cfg.get("game_night", "stream") == "stream" else game_night
-            if not JOB.start("Game Night", night(cfg, game)):
+            room = data.get("room") or "living"
+            if room not in ("living", "bedroom"):
+                raise ValueError("room is living or bedroom")
+            app = data.get("app")
+            if app is not None:
+                if not isinstance(app, str) or not re.fullmatch(r"[\w .\-]{1,40}", app):
+                    raise ValueError("bad Sunshine app name")
+            if room == "bedroom":
+                scene = bedroom_stream_night(cfg, game, app)
+                label = "Bedroom Game Night"
+            elif app is not None:
+                scene = stream_night(cfg, game, app)
+                label = "Game Night"
+            else:
+                night = stream_night if cfg.get("game_night", "stream") == "stream" else game_night
+                scene = night(cfg, game)
+                label = "Game Night"
+            if not JOB.start(label, scene):
                 raise RuntimeError("already busy with " + JOB.snapshot()["name"])
             return {}
         if path == "/api/party":
@@ -2145,7 +2429,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise RuntimeError("already busy with " + JOB.snapshot()["name"])
             return {}
         if path == "/api/desk":
-            if not JOB.start("Back to desk", back_to_desk(cfg, bool(data.get("tvOff")))):
+            room = data.get("room") or "living"
+            if room not in ("living", "bedroom"):
+                raise ValueError("room is living or bedroom")
+            label = "Ending bedroom stream" if room == "bedroom" else "Back to desk"
+            scene = back_to_desk(cfg, bool(data.get("tvOff")), room) if room != "living" else back_to_desk(cfg, bool(data.get("tvOff")))
+            if not JOB.start(label, scene):
                 raise RuntimeError("already busy with " + JOB.snapshot()["name"])
             return {}
         if path.startswith("/api/bedroom/"):
@@ -2159,8 +2448,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path in ("", "/"):
             path = "/index.html"
         rel = os.path.normpath(path.lstrip("/"))
-        full = os.path.join(WEB, rel)
-        if rel.startswith("..") or not os.path.isfile(full):
+        full = os.path.realpath(os.path.join(WEB, rel))
+        web_root = os.path.realpath(WEB)
+        if rel.startswith("..") or os.path.commonpath([web_root, full]) != web_root or not os.path.isfile(full):
             return self.error(404, "not found")
         with open(full, "rb") as f:
             data = f.read()
@@ -2186,11 +2476,67 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self.server_name, self.server_port = self.server_address[:2]
 
 
+class DualStackServer(Server):
+    """Binds :: with IPV6_V6ONLY=0 so both IPv4 and IPv6 (including Tailscale v6) work."""
+    address_family = socket.AF_INET6
+
+    def server_bind(self):
+        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
+
+
+def bind_server(port):
+    try:
+        return DualStackServer(("::", port), Handler)
+    except OSError:
+        return Server(("0.0.0.0", port), Handler)
+
+
+def cmd_devices(args):
+    with _cfg_lock:
+        cfg = load_config()
+        tokens = cfg["tokens"]
+        if "--revoke" in args:
+            i = args.index("--revoke") + 1
+            target = args[i] if i < len(args) else ""
+            if not target:
+                print("usage: couchd.py devices --revoke ID|all", file=sys.stderr)
+                return 2
+            if target == "all":
+                n = len(tokens)
+                cfg["tokens"] = {}
+                save_config(cfg)
+                print(f"Revoked {n} device(s).")
+                return 0
+            matches = [k for k in tokens if k.startswith(target.lower())]
+            if not matches:
+                print(f"No device matches {target!r}.", file=sys.stderr)
+                return 1
+            if len(matches) > 1:
+                print(f"{target!r} matches {len(matches)} devices; give more characters.", file=sys.stderr)
+                return 2
+            del tokens[matches[0]]
+            save_config(cfg)
+            print(f"Revoked {matches[0][:8]}.")
+            return 0
+    if not tokens:
+        print("No signed-in devices.")
+        return 0
+    for h, meta in sorted(tokens.items(), key=lambda kv: kv[1].get("since", 0) if isinstance(kv[1], dict) else 0, reverse=True):
+        since = meta.get("since", 0) if isinstance(meta, dict) else 0
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(since)) if since else "?"
+        dev = (meta.get("device") if isinstance(meta, dict) else "") or "Unknown device"
+        print(f"{h[:8]}  {when}  {dev}")
+    return 0
+
+
 def main():
     args = sys.argv[1:]
-    if not args or args[0] not in ("serve", "pin"):
+    if not args or args[0] not in ("serve", "pin", "devices"):
         print(__doc__)
         return 2
+    if args[0] == "devices":
+        return cmd_devices(args[1:])
     if args[0] == "pin":
         with _cfg_lock:
             cfg = load_config()
@@ -2216,10 +2562,17 @@ def main():
         return 0
     port = 8787
     if "--port" in args:
-        port = int(args[args.index("--port") + 1])
+        i = args.index("--port") + 1
+        try:
+            port = int(args[i])
+            if not 1 <= port <= 65535:
+                raise ValueError
+        except (IndexError, ValueError):
+            print("port must be an integer 1-65535", file=sys.stderr)
+            return 2
     with _cfg_lock:
         cfg = load_config()
-    httpd = Server(("0.0.0.0", port), Handler)
+    httpd = bind_server(port)
     threading.Thread(target=watch_input, daemon=True).start()
     if os.path.exists(PICTURE_FLAG):
         watch_picture(cfg)   # restarted mid-stream (an update): still owe the TV its films picture

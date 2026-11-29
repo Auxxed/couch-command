@@ -180,6 +180,10 @@ def test_commit(commit):
             t.extractall(tmp, filter="data")
         code = [name for name in ("couchd.py", "couch-update") if os.path.isfile(os.path.join(tmp, name))]
         steps = [("compiling", [sys.executable, "-I", "-m", "py_compile", *code])]
+        if os.path.isfile(os.path.join(tmp, "bedroom-stream")) and shutil.which("bash"):
+            steps.append(("bedroom-stream syntax", ["bash", "-n", "bedroom-stream"]))
+        if os.path.isfile(os.path.join(tmp, "web", "app.js")) and shutil.which("node"):
+            steps.append(("web/app.js syntax", ["node", "--check", os.path.join("web", "app.js")]))
         tests = os.path.join(tmp, "tests")
         if os.path.isdir(tests):
             for name in sorted(os.listdir(tests)):

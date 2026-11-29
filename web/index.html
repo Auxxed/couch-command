@@ -88,14 +88,31 @@
         </div>
 
         <form class="type" id="type-form" autocomplete="off" hidden>
-          <input id="type-text" type="text" placeholder="Type on the TV…" maxlength="200" enterkeyhint="send">
-          <button type="submit">Send</button>
+          <input id="type-text" type="text" placeholder="Type or paste a link…" maxlength="500" enterkeyhint="send">
+          <button type="submit" id="type-submit">Send</button>
         </form>
+
+        <!-- Now Playing (living room Streamer or bedroom onn) -->
+        <div class="np" id="now-playing" hidden>
+          <div class="np-info">
+            <small id="np-app"></small>
+            <b id="np-title"></b>
+            <span id="np-artist" hidden></span>
+          </div>
+          <div class="np-controls">
+            <button data-key="previous" aria-label="Previous"><svg viewBox="0 0 24 24"><path d="M19 20L9 12l10-8v16zM5 19V5"/></svg></button>
+            <button data-key="playpause" aria-label="Play or pause"><svg viewBox="0 0 24 24"><path d="M6 5v14l8-7zM16 5v14M20 5v14"/></svg></button>
+            <button data-key="next" aria-label="Next"><svg viewBox="0 0 24 24"><path d="M5 4l10 8-10 8V4zM19 5v14"/></svg></button>
+          </div>
+        </div>
 
         <div class="apps-head">
           <h3 id="apps-title">Streamer apps</h3>
-          <!-- Rings the Streamer's remote, like the button on the back of the Streamer -->
-          <button class="chip" id="btn-findremote"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9M10.3 21a1.9 1.9 0 0 0 3.4 0"/></svg>Find remote</button>
+          <div class="apps-actions">
+            <button class="chip" id="btn-tv-controls" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></svg>TV</button>
+            <!-- Rings the Streamer's remote, like the button on the back of the Streamer -->
+            <button class="chip" id="btn-findremote"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9M10.3 21a1.9 1.9 0 0 0 3.4 0"/></svg>Find</button>
+          </div>
         </div>
         <div class="apps" id="apps"></div>
 
@@ -186,11 +203,26 @@
             </div>
           </div>
         </section>
+
+        <div class="foot-actions">
+          <button class="link" id="btn-logout">Sign out</button>
+        </div>
       </section>
 
       <!-- Games -->
       <section class="tab" id="tab-games" hidden>
-        <input class="search" id="search" type="search" placeholder="Search games" autocomplete="off">
+        <div class="games-bar">
+          <input class="search" id="search" type="search" placeholder="Search games" autocomplete="off">
+          <button class="games-refresh" id="btn-games-refresh" aria-label="Refresh games">
+            <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
+          </button>
+        </div>
+        <div class="game-filters" id="game-filters" role="group" aria-label="Filter games">
+          <button class="active" data-filter="all">All</button>
+          <button data-filter="Steam">Steam</button>
+          <button data-filter="Steam shortcut">Shortcuts</button>
+          <button data-filter="Lutris">Lutris</button>
+        </div>
         <div class="games" id="games"></div>
       </section>
     </main>
@@ -218,13 +250,64 @@
         </div>
       </div>
       <div class="progress" id="progress" hidden><span></span></div>
+      <div class="segmented gn-apps" id="gn-apps" aria-label="Stream app" hidden></div>
       <button class="primary" id="btn-night">Start Game Night</button>
       <button class="ghost" id="btn-party">Party Night · Last Call<small class="muted"> phones join at :8790</small></button>
       <button class="toggle" id="tg-couch" aria-pressed="false">
         <span><b>PC on TV</b><small>Over the HDMI cable · Ctrl+Super+Alt+T</small></span><i></i>
       </button>
-      <button class="ghost" id="btn-desk" hidden>Back to desk</button>
+      <div class="sheet-row" id="gn-end-row" hidden>
+        <button class="ghost" id="btn-desk">Back to desk</button>
+        <button class="ghost danger" id="btn-desk-off">End &amp; TV off</button>
+      </div>
       <button class="link" id="gn-close">Close</button>
+    </div>
+  </div>
+
+  <!-- TV quick controls sheet (living room LG TV) -->
+  <div class="sheet-backdrop" id="tv-sheet" hidden>
+    <div class="sheet tv-sheet" role="dialog" aria-modal="true" aria-labelledby="tv-sheet-title">
+      <h2 id="tv-sheet-title">TV controls</h2>
+      <div class="lt-slider">
+        <label for="tv-vol">Volume</label><span id="tv-vol-read">—</span>
+        <input type="range" id="tv-vol" min="0" max="100" step="1" value="0">
+      </div>
+      <div class="lt-slider">
+        <label for="tv-back">Backlight</label><span id="tv-back-read">—</span>
+        <input type="range" id="tv-back" min="0" max="100" step="5" value="100">
+      </div>
+      <button class="ghost" id="tv-screen-btn">Screen off (audio only)</button>
+      <div class="tv-group">
+        <div class="tv-group-head"><h4>Sleep timer</h4><small class="muted" id="tv-sleep-note"></small></div>
+        <div class="chip-grid" id="tv-sleep-chips">
+          <button data-sleep="0">Off</button>
+          <button data-sleep="15">15m</button>
+          <button data-sleep="30">30m</button>
+          <button data-sleep="60">60m</button>
+          <button data-sleep="90">90m</button>
+        </div>
+      </div>
+      <div class="tv-group">
+        <h4>Picture mode</h4>
+        <div class="chip-grid" id="tv-pic-chips">
+          <button data-pic="filmMaker">Filmmaker</button>
+          <button data-pic="game">Game</button>
+          <button data-pic="cinema">Cinema</button>
+          <button data-pic="normal">Standard</button>
+        </div>
+      </div>
+      <div class="tv-group">
+        <h4>Sound mode</h4>
+        <div class="chip-grid" id="tv-sound-chips">
+          <button data-sound="aiSoundPlus">AI Sound</button>
+          <button data-sound="movie">Cinema</button>
+          <button data-sound="news">Voice</button>
+          <button data-sound="music">Music</button>
+          <button data-sound="game">Game</button>
+          <button data-sound="standard">Standard</button>
+        </div>
+      </div>
+      <button class="link" id="tv-close">Close</button>
     </div>
   </div>
 
@@ -243,9 +326,21 @@
       <div class="sheet-art" id="sheet-art"></div>
       <h2 id="sheet-title"></h2>
       <p class="muted" id="sheet-source"></p>
-      <button class="primary" id="sheet-tv">Play on the TV</button>
+      <button class="primary" id="sheet-tv">Play on Living Room TV</button>
+      <button class="ghost" id="sheet-bedroom">Play in Bedroom</button>
       <button class="ghost" id="sheet-desk">Play at the desk</button>
       <button class="link" id="sheet-cancel">Cancel</button>
+    </div>
+  </div>
+
+  <!-- Shared link sheet (from phone Share menu) -->
+  <div class="sheet-backdrop" id="share-sheet" hidden>
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="share-title">
+      <h2 id="share-title">Open link on TV</h2>
+      <p class="muted share-url" id="share-url"></p>
+      <button class="primary" id="share-living">Living room Streamer</button>
+      <button class="ghost" id="share-bedroom">Bedroom onn</button>
+      <button class="link" id="share-cancel">Cancel</button>
     </div>
   </div>
 

@@ -30,6 +30,7 @@ set -u
 OUT=BEDROOM
 STATE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bedroom-stream"
 IDLE_GIVE_BACK=900   # seconds without a stream before the watcher lets the PC idle again
+IDLE_TEARDOWN=2700   # seconds without a stream before cleaning up a forgotten BEDROOM screen
 mkdir -p "$STATE"
 
 screen() {
@@ -137,15 +138,18 @@ give_back_idle() {
 # and library window stay where they are, like Couch Command's Game Night does.
 move_new_windows() {
   local bed clients addr
+  [ -f "$STATE/session" ] && [ -f "$STATE/known" ] || return 0
   bed=$(hyprctl monitors -j | jq --arg o "$OUT" '.[] | select(.name == $o) | .id')
-  [ -n "$bed" ] || return
-  clients=$(hyprctl clients -j) || return
+  [ -n "$bed" ] || return 0
+  clients=$(hyprctl clients -j) || return 0
   for addr in $(jq -r '.[] | select(.mapped) | .address' <<<"$clients"); do
+    [ -f "$STATE/session" ] && [ -f "$STATE/known" ] || return 0
     grep -qx "$addr" "$STATE/known" && continue
     echo "$addr" >> "$STATE/known"
     jq -e --arg a "$addr" --argjson bed "$bed" '.[] | select(.address == $a)
         | (.class == "steam" and .title != "Steam Big Picture Mode") or .monitor == $bed' \
         <<<"$clients" >/dev/null && continue
+    [ -f "$STATE/session" ] || return 0
     hyprctl dispatch "hl.dsp.window.move({ monitor = '$OUT', window = 'address:$addr' })" >/dev/null
     hyprctl dispatch "hl.dsp.focus({ window = 'address:$addr' })" >/dev/null
   done
@@ -264,7 +268,18 @@ watch() {
       follow_steam
     else
       quiet=$((quiet + 2))
-      [ "$quiet" -ge "$IDLE_GIVE_BACK" ] && { give_back_idle; release_mouse; }
+      # Let the PC idle again after 15 min, but keep hold_mouse until BEDROOM is actually
+      # removed so a focus event on the invisible screen cannot trap the cursor.
+      [ "$quiet" -ge "$IDLE_GIVE_BACK" ] && give_back_idle
+      if [ "$quiet" -ge "$IDLE_TEARDOWN" ]; then
+        rm -f "$STATE/session" "$STATE/known"
+        if [ -n "$(big_picture)" ]; then
+          setsid steam steam://close/bigpicture </dev/null >/dev/null 2>&1 &
+        fi
+        give_back_idle
+        release_mouse
+        finish
+      fi
       # Sunshine quit (its tray menu) or crashed mid-stream: nobody will run stop.
       if alive; then gone=0; else gone=$((gone + 2)); fi
       if [ "$gone" -ge 30 ]; then

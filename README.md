@@ -2,18 +2,21 @@
 
 A phone remote for the living room and the bedroom, served from the PC on the home network.
 
-- **Remote:** LG TV power, volume, inputs (Streamer, PC, PS5), d-pad and typing. Streamer app buttons.
-  Streamer and PS5 take the PC off the TV, as does the TV going to either one by itself.
+- **Remote:** LG TV power, volume (with hold-to-repeat), inputs (Streamer, PC, Input sheet), d-pad,
+  typing and opening links (including YouTube links straight into SmartTube, or sharing a link from
+  your phone's Share menu). Now Playing card with media controls, Find remote, and a TV controls sheet
+  (volume/backlight sliders, screen off, sleep timer, picture and sound modes).
   Everything goes through the `auxxed.tvremote` bar plugin (`omarchy-shell tv ...`),
   so the TV and Streamer each keep a single connection.
-- **Games:** Steam games, Steam shortcuts (non-Steam games) and Lutris, newest played first.
-  Each one plays on the TV or at the desk.
-- **Game Night:** wakes the TV, turns on the TV as a display, switches the TV to the PC,
-  moves sound to the TV and opens the game (or Big Picture) there.
-  **Back to desk** reverses it and switches the TV back to the Streamer.
+- **Games:** Steam games, Steam shortcuts (non-Steam games) and Lutris, newest played first, with
+  source filters and refresh. Play any game on the living-room TV, in the bedroom, or at the desk.
+- **Game Night:** streams Steam or Desktop from Sunshine to Moonlight on either the living-room
+  Streamer or the bedroom onn 4K Pro (or uses the HDMI cable if configured), with seamless room
+  handoff and an **End & TV off** option.
 - **Peak:** a Puffco Peak card under the Streamer apps, when QuickPuff runs on the PC (see below).
-- **Bedroom:** the switch at the top of the Remote tab moves the whole remote to the bedroom's
-  onn. 4K Plus on the Hisense Roku TV (see below). The phone remembers which room it was on.
+- **Bedroom:** the switch at the top of the Remote tab moves the whole remote (including Game Night
+  streaming, Now Playing, and link opening) to the bedroom's onn. 4K box on the Hisense Roku TV.
+  The phone remembers which room it was on.
 
 ## Bedroom
 
@@ -87,6 +90,7 @@ systemctl --user enable --now couch-command    # via ~/.config/systemd/user/couc
 python3 couchd.py pin          # the PINs that sign in
 python3 couchd.py pin --new    # new PIN; drops extra PINs, signs every phone out
 python3 couchd.py pin --add 1234      # also accept another PIN (--remove to drop it)
+python3 couchd.py devices             # list signed-in phones (--revoke ID|all to sign out)
 ```
 
 Open `http://<pc-ip>:8787` on the phone and use "Add to Home screen".

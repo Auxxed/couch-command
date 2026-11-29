@@ -119,6 +119,29 @@ class MouseHold(unittest.TestCase):
         start = text.split("start() {", 1)[1].split("\n}\n", 1)[0]
         self.assertLess(start.index("hold_mouse"), start.index("hl.dsp.focus"))
 
+    def test_move_new_windows_aborts_when_known_missing(self):
+        fake = self.path("bin", "hyprctl")
+        with open(fake, "w") as f:
+            f.write("""#!/bin/bash
+case "$1" in
+  monitors) echo '[{"name":"BEDROOM","id":9}]' ;;
+  clients) echo '[{"address":"0x1","mapped":true,"monitor":0,"class":"firefox","title":"Docs"}]' ;;
+  dispatch) echo "$2" >> "$T/dispatches" ;;
+esac
+""")
+        os.chmod(fake, 0o755)
+        self.start_session()
+        # No $STATE/known (stop removed it mid-pass): must not move desk windows onto BEDROOM.
+        code = (
+            'OUT=BEDROOM\nSTATE="$T/state"\n'
+            f'eval "$(sed -n \'/^move_new_windows() {{/,/^}}/p\' {SCRIPT!r})"\n'
+            'move_new_windows\n'
+        )
+        env = {**os.environ, "T": self.tmp, "PATH": self.path("bin") + ":" + os.environ["PATH"]}
+        r = subprocess.run(["bash", "-c", code], env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(self.path("dispatches")))
+
 
 if __name__ == "__main__":
     unittest.main()

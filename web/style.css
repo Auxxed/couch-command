@@ -163,6 +163,21 @@ main { flex: 1; overflow-y: auto; padding: 6px 16px 28px; -webkit-overflow-scrol
 
 .apps-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 28px 2px 10px; }
 .apps-head h3 { margin: 0; }
+.apps-actions { display: flex; align-items: center; gap: 6px; }
+.np {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  margin-top: 16px; padding: 12px 12px 12px 14px; border-radius: 16px;
+  background: var(--background); border: 1px solid color-mix(in srgb, var(--foreground) 7%, transparent);
+}
+.np-info { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.np-info small { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--accent); font-weight: 650; }
+.np-info b { font-size: 14px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.np-info span { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.np-controls { display: flex; align-items: center; gap: 4px; flex: none; }
+.np-controls button { width: 38px; height: 38px; border-radius: 10px; display: grid; place-items: center; background: var(--darker-background); color: var(--foreground); }
+.np-controls svg { width: 18px; height: 18px; }
+.foot-actions { display: flex; justify-content: center; margin-top: 20px; }
+.foot-actions .link { font-size: 13px; padding: 8px 14px; }
 .chip {
   display: inline-flex; align-items: center; gap: 6px; padding: 7px 12px; border-radius: 99px;
   font-size: 13px; font-weight: 600; color: var(--muted);
@@ -339,8 +354,17 @@ main { flex: 1; overflow-y: auto; padding: 6px 16px 28px; -webkit-overflow-scrol
 }
 
 /* --- games ----------------------------------------------------------------- */
+.games-bar { display: flex; gap: 8px; }
 .search { width: 100%; display: block; }
-.games { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 12px; margin-top: 14px; }
+.games-refresh { width: 46px; flex: none; display: grid; place-items: center; color: var(--muted); }
+.games-refresh.spin svg { animation: spin .7s linear infinite; }
+.game-filters { display: flex; gap: 6px; margin-top: 10px; overflow-x: auto; }
+.game-filters button {
+  padding: 6px 12px; border-radius: 99px; font-size: 13px; font-weight: 600;
+  color: var(--muted); background: var(--background); white-space: nowrap;
+}
+.game-filters button.active { background: var(--lighter-background); color: var(--foreground); }
+.games { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 12px; margin-top: 12px; }
 .game { padding: 0; background: none; border-radius: 12px; text-align: left; }
 .cover {
   aspect-ratio: 2 / 3; border-radius: 12px; overflow: hidden; position: relative;
@@ -371,7 +395,27 @@ main { flex: 1; overflow-y: auto; padding: 6px 16px 28px; -webkit-overflow-scrol
   width: 100%; background: var(--background); border-radius: 22px 22px 0 0;
   padding: 18px 16px calc(env(safe-area-inset-bottom) + 14px);
   display: flex; flex-direction: column; gap: 10px; animation: up .2s ease-out;
+  max-height: 88dvh; overflow-y: auto;
 }
+.sheet-row { display: flex; gap: 8px; }
+.sheet-row > button { flex: 1; }
+.ghost.danger { color: var(--red); background: color-mix(in srgb, var(--red) 12%, transparent); }
+.gn-apps { flex: none; background: var(--darker-background); }
+.gn-apps button { padding: 8px 6px; font-size: 14px; }
+.tv-group { display: flex; flex-direction: column; gap: 6px; margin-top: 2px; }
+.tv-group-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.tv-group h4 { margin: 0 2px; font-size: 11px; font-weight: 650; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.chip-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(76px, 1fr)); gap: 6px; }
+.chip-grid button {
+  padding: 9px 6px; font-size: 13px; font-weight: 600; color: var(--muted);
+  background: var(--darker-background); border: 1px solid transparent; border-radius: 12px;
+}
+.chip-grid button.on {
+  color: var(--foreground);
+  background: color-mix(in srgb, var(--accent) 18%, var(--darker-background));
+  border-color: var(--accent);
+}
+.share-url { word-break: break-all; font-size: 13px; line-height: 1.35; }
 .sheet-art { height: 150px; border-radius: 14px; overflow: hidden; background: var(--lighter-background); }
 .sheet-art img { width: 100%; height: 100%; object-fit: cover; }
 .sheet-art.text { background: linear-gradient(160deg, color-mix(in srgb, var(--hue) 55%, var(--background)), var(--darker-background)); }
