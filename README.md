@@ -8,12 +8,19 @@ A phone remote for the living room and the bedroom, served from the PC on the ho
   (volume/backlight sliders, screen off, sleep timer, picture and sound modes).
   Everything goes through the `auxxed.tvremote` bar plugin (`omarchy-shell tv ...`),
   so the TV and Streamer each keep a single connection.
-- **Games:** Steam games, Steam shortcuts (non-Steam games) and Lutris, newest played first, with
-  source filters and refresh. Play any game on the living-room TV, in the bedroom, or at the desk.
+- **Games:** Steam games, Steam shortcuts (non-Steam games), Lutris and Omakade's emulated games
+  (Lichii, Ryujinx, PCSX2), newest played first, with source filters and refresh. Play any game on the living-room TV, in the bedroom, or at the desk.
 - **Game Night:** streams Steam or Desktop from Sunshine to Moonlight on either the living-room
   Streamer or the bedroom onn 4K Pro (or uses the HDMI cable if configured), with seamless room
   handoff and an **End & TV off** option.
 - **Peak:** a Puffco Peak card under the Streamer apps, when QuickPuff runs on the PC (see below).
+- **PC tab:** a touchpad and keyboard for the PC (see below).
+- **Goodnight:** the moon at the top opens a sheet that turns off, in one tap, whatever is ticked:
+  the living-room TV (ending Game Night and sending the sound back to the desk), the bedroom TV
+  (ending a bedroom stream), the Peak (stops heating, lantern off) and the desk lights
+  (`omarchy-shell lights off`). Sleeping the PC is there too, off by default, since the phone can't
+  wake it again. Each part runs on its own, so a TV that doesn't answer doesn't stop the rest; the
+  sheet only shows the bedroom, Peak and lights when this PC has them. The ticks stay on the phone.
 - **Bedroom:** the switch at the top of the Remote tab moves the whole remote (including Game Night
   streaming, Now Playing, and link opening) to the bedroom's onn. 4K box on the Hisense Roku TV.
   The phone remembers which room it was on.
@@ -47,6 +54,19 @@ Pairing again (a code shows on the bedroom TV; adb must already be allowed there
 XDG_STATE_HOME=~/.local/state/couch-command/bedroom \
   python3 -I ~/.config/omarchy/plugins/auxxed.tvremote/bridge/atv.py pair 10.0.0.187
 ```
+
+## PC tab
+
+A touchpad and keyboard for the PC, for the moments a game launcher or a login wants a mouse.
+
+- Drag to move; tap to click; tap, then touch again and hold to drag. Two fingers scroll, or tap for
+  a right-click. The Left and Right buttons under the pad press and release like real ones.
+- Esc, Tab, Super, Backspace, Enter and the arrows, plus a box that types text on the PC
+  (US layout; characters it can't type are skipped and counted).
+- While the TV shows the PC (Game Night or the HDMI cable), opening the tab moves the pointer to
+  the middle of that screen, and leaving the tab puts it back on the desk where it was.
+- Uses a virtual mouse and keyboard made through `/dev/uinput` ("Couch Command touchpad"), which
+  the desktop session can write to. It's made on first use and goes away when couchd stops.
 
 ## Peak
 
@@ -139,6 +159,10 @@ with the GitHub CLI: `gh auth login`, then `gh auth setup-git`.
 - Sign-in gives an HttpOnly, SameSite=Strict cookie. Only its SHA-256 is stored, in
   `~/.local/state/couch-command/config.json` (mode 600).
 - POSTs need an `X-Couch: 1` header. Every action is a fixed command; nothing from the phone reaches a shell.
+- **A signed-in phone can use the PC's mouse and keyboard** (the PC tab): anything you could do
+  sitting at the desk, it can do. That's the same trust the PIN already gives (launching games,
+  the TV), but keep the PIN to people you'd hand your keyboard to. The phone only sends numbers,
+  a button, a key from a short list, or text typed key by key; moves and text are capped.
 - QuickPuff: only this user's daemon (checked with `SO_PEERCRED`); answers are capped at 1 MiB a line
   and time out after 5 s (status) or 10 s (profile, stop).
 

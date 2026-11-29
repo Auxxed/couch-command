@@ -1615,13 +1615,246 @@ $("#peak-stop").addEventListener("click", async (e) => {
 
 // --- tabs --------------------------------------------------------------------
 
+let tab = "remote";
 $$(".tabs button").forEach((b) => b.addEventListener("click", () => {
   buzz();
+  const was = tab;
+  tab = b.dataset.tab;
   $$(".tabs button").forEach((x) => x.classList.toggle("active", x === b));
-  $("#tab-remote").hidden = b.dataset.tab !== "remote";
-  $("#tab-games").hidden = b.dataset.tab !== "games";
-  if (b.dataset.tab === "games") loadGames();
+  $("#tab-remote").hidden = tab !== "remote";
+  $("#tab-games").hidden = tab !== "games";
+  $("#tab-pc").hidden = tab !== "pc";
+  $("main").classList.toggle("pc-mode", tab === "pc");
+  if (tab === "games") loadGames();
+  if (tab === "pc" && was !== "pc") pointerHere(true);
+  if (was === "pc" && tab !== "pc") pointerHere(false);
 }));
+
+// --- PC touchpad -------------------------------------------------------------
+// Moves are added up and sent one request at a time, in order with clicks and keys, so a
+// click never lands before the move in front of it and a slow network just sends bigger moves.
+
+const TAP_MS = 220, TAP_SLOP = 8, DOUBLE_MS = 280;
+const pcQueue = [];
+let pcBusy = false, pcErrorAt = 0;
+
+const MOVE_KEYS = ["dx", "dy", "wheel", "hwheel"];
+let pcCarry = { dx: 0, dy: 0, wheel: 0, hwheel: 0 };  // fractions not sent yet
+
+function pcSend(path, body) {
+  const last = pcQueue[pcQueue.length - 1];
+  if (path !== "/api/pc/move") pcQueue.push({ path, body });
+  else if (last && last.path === path) for (const k of MOVE_KEYS) last.body[k] += body[k] || 0;
+  else pcQueue.push({ path, body: { dx: 0, dy: 0, wheel: 0, hwheel: 0, ...body } });
+  pcPump();
+}
+
+const pcMove = (dx, dy, wheel = 0, hwheel = 0) => pcSend("/api/pc/move", { dx, dy, wheel, hwheel });
+
+async function pcPump() {
+  if (pcBusy || !pcQueue.length) return;
+  const item = pcQueue.shift();
+  if (item.path === "/api/pc/move") {
+    // Whole pixels go now; the fractions wait for the next move.
+    for (const k of MOVE_KEYS) {
+      const total = item.body[k] + pcCarry[k];
+      item.body[k] = Math.trunc(total);
+      pcCarry[k] = total - item.body[k];
+    }
+    if (MOVE_KEYS.every((k) => !item.body[k])) return pcPump();
+  }
+  pcBusy = true;
+  try {
+    await api(item.path, item.body);
+  } catch (e) {
+    if (Date.now() - pcErrorAt > 3000) toast(e.message, true);
+    pcErrorAt = Date.now();
+    // Drop what's waiting, except releases: a button must never stay held down.
+    const keep = pcQueue.filter((q) => q.path === "/api/pc/button" && q.body.action === "up");
+    pcQueue.length = 0;
+    pcQueue.push(...keep);
+  }
+  pcBusy = false;
+  pcPump();
+}
+
+async function pointerHere(on) {
+  try {
+    const r = await api("/api/pc/pointer", { tv: on });
+    if (on) {
+      $("#pc-where").textContent = r.screen === "tv" ? "Pointer on the TV" : "Pointer on the desk";
+      $("#pc-where").classList.toggle("on-tv", r.screen === "tv");
+    }
+  } catch (e) {
+    if (on) toast(e.message, true);
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (tab === "pc") pointerHere(!document.hidden);
+});
+
+const pad = $("#touchpad");
+const fingers = new Map();       // pointerId -> last {x, y}
+let touchStart = 0, maxFingers = 0, travel = 0, lastTap = 0, dragging = false;
+
+pad.addEventListener("pointerdown", (e) => {
+  e.preventDefault();
+  pad.setPointerCapture(e.pointerId);
+  if (!fingers.size) {
+    touchStart = e.timeStamp;
+    maxFingers = 0;
+    travel = 0;
+    // Tap, then touch again and hold: drag with the left button down.
+    if (e.timeStamp - lastTap < DOUBLE_MS) {
+      dragging = true;
+      pcSend("/api/pc/button", { button: "left", action: "down" });
+    }
+  }
+  fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  maxFingers = Math.max(maxFingers, fingers.size);
+  pad.classList.add("touching");
+});
+
+pad.addEventListener("pointermove", (e) => {
+  const f = fingers.get(e.pointerId);
+  if (!f) return;
+  e.preventDefault();
+  const dx = e.clientX - f.x, dy = e.clientY - f.y;
+  f.x = e.clientX;
+  f.y = e.clientY;
+  travel += Math.hypot(dx, dy);
+  if (fingers.size >= 2) {
+    // Two fingers scroll, like a laptop touchpad (content follows the fingers). Only the
+    // first finger counts, so the second doesn't double it.
+    if (e.pointerId !== fingers.keys().next().value) return;
+    pcMove(0, 0, dy * 5, -dx * 5);
+    return;
+  }
+  // Faster swipes go further, so one swipe crosses the screen and slow ones stay precise.
+  const speed = Math.hypot(dx, dy);
+  const gain = 2.2 + Math.min(speed / 6, 2.8);
+  pcMove(dx * gain, dy * gain);
+});
+
+function fingerUp(e) {
+  if (!fingers.delete(e.pointerId)) return;
+  if (fingers.size) return;
+  pad.classList.remove("touching");
+  const quick = e.timeStamp - touchStart < TAP_MS && travel < TAP_SLOP * maxFingers;
+  if (dragging) {
+    dragging = false;
+    pcSend("/api/pc/button", { button: "left", action: "up" });
+    lastTap = 0;
+    return;
+  }
+  if (e.type === "pointerup" && quick) {
+    buzz();
+    pcSend("/api/pc/button", { button: maxFingers >= 2 ? "right" : "left", action: "click" });
+    lastTap = maxFingers >= 2 ? 0 : e.timeStamp;
+  }
+}
+pad.addEventListener("pointerup", fingerUp);
+pad.addEventListener("pointercancel", fingerUp);
+pad.addEventListener("contextmenu", (e) => e.preventDefault());
+
+// The two buttons under the pad press and release like real ones, so holding one while
+// moving on the pad drags.
+$$(".tp-buttons button").forEach((b) => {
+  const button = b.dataset.pcbtn;
+  b.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    buzz();
+    b.setPointerCapture(e.pointerId);
+    b.classList.add("down");
+    pcSend("/api/pc/button", { button, action: "down" });
+  });
+  const up = () => {
+    if (!b.classList.contains("down")) return;
+    b.classList.remove("down");
+    pcSend("/api/pc/button", { button, action: "up" });
+  };
+  b.addEventListener("pointerup", up);
+  b.addEventListener("pointercancel", up);
+  b.addEventListener("contextmenu", (e) => e.preventDefault());
+});
+
+$("#tp-keys").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-pckey]");
+  if (!b) return;
+  buzz();
+  pcSend("/api/pc/key", { key: b.dataset.pckey });
+});
+
+$("#pc-type-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const input = $("#pc-type-text");
+  const text = input.value;
+  if (!text) {
+    pcSend("/api/pc/key", { key: "enter" });
+    return;
+  }
+  buzz();
+  try {
+    const r = await api("/api/pc/text", { text });
+    input.value = "";
+    if (r.skipped) toast(`Typed it, minus ${r.skipped} character${r.skipped > 1 ? "s" : ""} the keyboard can't type`);
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+// --- Goodnight ---------------------------------------------------------------
+
+const NIGHT_KEY = "cc_goodnight";
+const NIGHT_DEFAULT = { living: true, bedroom: true, peak: true, lights: true, sleep: false };
+
+function nightChoices() {
+  try {
+    return { ...NIGHT_DEFAULT, ...JSON.parse(localStorage.getItem(NIGHT_KEY) || "{}") };
+  } catch {
+    return { ...NIGHT_DEFAULT };
+  }
+}
+
+async function openGoodnight() {
+  buzz();
+  const picks = nightChoices();
+  $$("[data-night]").forEach((b) => b.setAttribute("aria-pressed", String(!!picks[b.dataset.night])));
+  $("#night-sheet").hidden = false;
+  try {
+    const can = await api("/api/goodnight");
+    for (const part of ["bedroom", "peak", "lights"]) $(`[data-night="${part}"]`).hidden = !can[part];
+  } catch {
+    // Offer what was shown last time.
+  }
+}
+
+function closeGoodnight() {
+  $("#night-sheet").hidden = true;
+}
+
+$("#btn-goodnight").addEventListener("click", openGoodnight);
+$("#night-close").addEventListener("click", closeGoodnight);
+$("#night-sheet").addEventListener("click", (e) => { if (e.target.id === "night-sheet") closeGoodnight(); });
+$$("[data-night]").forEach((b) => b.addEventListener("click", () => {
+  buzz();
+  const on = b.getAttribute("aria-pressed") !== "true";
+  b.setAttribute("aria-pressed", String(on));
+  const picks = nightChoices();
+  picks[b.dataset.night] = on;
+  localStorage.setItem(NIGHT_KEY, JSON.stringify(picks));
+}));
+$("#btn-night-go").addEventListener("click", () => {
+  const body = {};
+  $$("[data-night]").forEach((b) => { body[b.dataset.night] = !b.hidden && b.getAttribute("aria-pressed") === "true"; });
+  if (!Object.values(body).some(Boolean)) {
+    toast("Tick something to turn off", true);
+    return;
+  }
+  closeGoodnight();
+  act("/api/goodnight", body);
+});
 
 // --- start -------------------------------------------------------------------
 

@@ -1764,3 +1764,156 @@ class AppNames(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
+
+
+class FakeDevice(couchd.VirtualInput):
+    """VirtualInput writing to a pipe instead of /dev/uinput, decoded back into events."""
+
+    def __init__(self):
+        super().__init__()
+        self.r, w = os.pipe()
+        self.fd = w
+
+    def _open(self):
+        pass
+
+    def events(self):
+        os.set_blocking(self.r, False)
+        try:
+            data = os.read(self.r, 1 << 16)
+        except BlockingIOError:
+            return []
+        size = struct.calcsize("llHHi")
+        return [struct.unpack("llHHi", data[i:i + size])[2:] for i in range(0, len(data), size)]
+
+
+class PcInput(WebCase):
+    """The PC tab: a virtual mouse and keyboard, and the pointer moved onto the TV."""
+
+    def setUp(self):
+        super().setUp()
+        self.dev = FakeDevice()
+        self.saved = (couchd.PC_INPUT, couchd.monitors, couchd.cursor_pos, couchd.move_cursor)
+        couchd.PC_INPUT = self.dev
+        self.moves = []
+        self.cursor = [100.0, 100.0]
+        couchd.cursor_pos = lambda: tuple(self.cursor)
+        couchd.move_cursor = lambda x, y: (self.moves.append((int(x), int(y))), self.cursor.__setitem__(slice(None), [x, y]))
+        self.screens = [{"name": "DP-2", "description": "Desk", "x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1.25}]
+        couchd.monitors = lambda: self.screens
+        couchd._pointer_home["pos"] = None
+
+    def tearDown(self):
+        couchd.PC_INPUT, couchd.monitors, couchd.cursor_pos, couchd.move_cursor = self.saved
+        super().tearDown()
+
+    def test_move_scroll_and_clicks(self):
+        cookie = self.login()
+        self.assertEqual(self.request("POST", "/api/pc/move", {"dx": 5, "dy": -3}, cookie)[0], 200)
+        self.assertEqual(self.dev.events(), [(2, 0, 5), (2, 1, -3), (0, 0, 0)])
+        # Hi-res wheel every time, a classic click once 120 units add up.
+        self.request("POST", "/api/pc/move", {"wheel": 80}, cookie)
+        self.assertEqual(self.dev.events(), [(2, 11, 80), (0, 0, 0)])
+        self.request("POST", "/api/pc/move", {"wheel": 50}, cookie)
+        self.assertEqual(self.dev.events(), [(2, 11, 50), (2, 8, 1), (0, 0, 0)])
+        self.request("POST", "/api/pc/button", {"button": "right"}, cookie)
+        self.assertEqual(self.dev.events(), [(1, 0x111, 1), (0, 0, 0), (1, 0x111, 0), (0, 0, 0)])
+        self.request("POST", "/api/pc/key", {"key": "esc"}, cookie)
+        self.assertEqual(self.dev.events(), [(1, 1, 1), (0, 0, 0), (1, 1, 0), (0, 0, 0)])
+
+    def test_text_uses_shift_and_skips_what_it_cant_type(self):
+        cookie = self.login()
+        status, body, _ = self.request("POST", "/api/pc/text", {"text": "aB é"}, cookie)
+        self.assertEqual((status, body["skipped"]), (200, 1))
+        keys = [(code, value) for kind, code, value in self.dev.events() if kind == 1]
+        self.assertEqual(keys, [(30, 1), (30, 0), (42, 1), (48, 1), (48, 0), (42, 0), (57, 1), (57, 0)])
+
+    def test_refuses_bad_input(self):
+        cookie = self.login()
+        for path, body in (("/api/pc/button", {"button": "side"}),
+                           ("/api/pc/button", {"button": "left", "action": "hold"}),
+                           ("/api/pc/key", {"key": "ctrl+alt+delete"}),
+                           ("/api/pc/text", {"text": ""}),
+                           ("/api/pc/text", {"text": "x" * 501}),
+                           ("/api/pc/move", {"dx": "9"}),
+                           ("/api/pc/move", {"dx": True})):
+            self.assertEqual(self.request("POST", path, body, cookie)[0], 400, (path, body))
+        self.assertEqual(self.dev.events(), [])
+        self.request("POST", "/api/pc/move", {"dx": 10 ** 9}, cookie)
+        self.assertEqual(self.dev.events()[0], (2, 0, 4000))  # clamped
+        self.assertEqual(self.request("POST", "/api/pc/move", {"dx": 1})[0], 401)
+
+    def test_pointer_goes_to_the_tv_and_back(self):
+        cookie = self.login()
+        # Nothing on the TV: the pointer stays put.
+        self.assertEqual(self.request("POST", "/api/pc/pointer", {"tv": True}, cookie)[1]["screen"], "desk")
+        self.assertEqual(self.moves, [])
+        # A stream's virtual screen at 8000x0, 1920x1080 at scale 1: centre, then home again.
+        self.screens.append({"name": couchd.STREAM_SCREEN, "description": "Headless", "x": 8000, "y": 0,
+                             "width": 1920, "height": 1080, "scale": 1})
+        self.assertEqual(self.request("POST", "/api/pc/pointer", {"tv": True}, cookie)[1]["screen"], "tv")
+        self.assertEqual(self.moves, [(8960, 540)])
+        self.request("POST", "/api/pc/pointer", {"tv": False}, cookie)
+        self.assertEqual(self.moves[-1], (100, 100))
+        # Leaving the tab lets go of every button in case a release got lost.
+        released = [(code, value) for kind, code, value in self.dev.events() if kind == 1]
+        self.assertEqual(released, [(0x110, 0), (0x111, 0), (0x112, 0), (42, 0)])
+
+
+class Goodnight(WebCase):
+    """Goodnight: every ticked part on its own; one failing doesn't stop the rest."""
+
+    def setUp(self):
+        super().setUp()
+        self.calls = []
+        self.names = ("living_off", "bedroom_off", "peak_night", "lights_off", "onn_host", "run")
+        self.saved = {n: getattr(couchd, n) for n in self.names} | {"SLEEP_DELAY": couchd.SLEEP_DELAY}
+        couchd.living_off = lambda cfg, step: self.calls.append("living")
+        couchd.bedroom_off = lambda cfg, step: self.calls.append("bedroom")
+        couchd.peak_night = lambda: self.calls.append("peak")
+
+        def lights():
+            self.calls.append("lights")
+            raise RuntimeError("no answer")
+        couchd.lights_off = lights
+        couchd.onn_host = lambda: "192.0.2.7"
+        couchd.run = lambda cmd, timeout=10: (self.calls.append(" ".join(cmd)), (True, ""))[1]
+        couchd.SLEEP_DELAY = 0.05
+
+    def tearDown(self):
+        for n, v in self.saved.items():
+            setattr(couchd, n, v)
+        super().tearDown()
+
+    def wait_job(self):
+        self.assertTrue(couchd.wait_for(lambda: not couchd.JOB.snapshot()["running"], 5, 0.02))
+        return couchd.JOB.snapshot()
+
+    def test_runs_every_part_and_reports_the_one_that_failed(self):
+        cookie = self.login()
+        body = {"living": True, "bedroom": True, "peak": True, "lights": True, "sleep": True}
+        self.assertEqual(self.request("POST", "/api/goodnight", body, cookie)[0], 200)
+        job = self.wait_job()
+        self.assertEqual(job["name"], "Goodnight")
+        self.assertIn("desk lights (no answer)", job["error"])
+        self.assertTrue(couchd.wait_for(lambda: "systemctl suspend" in self.calls, 2, 0.02))
+        self.assertEqual(self.calls, ["living", "bedroom", "peak", "lights", "systemctl suspend"])
+
+    def test_only_what_is_ticked(self):
+        cookie = self.login()
+        self.request("POST", "/api/goodnight", {"peak": True}, cookie)
+        job = self.wait_job()
+        self.assertEqual((job["error"], self.calls), ("", ["peak"]))
+
+    def test_refusals(self):
+        cookie = self.login()
+        self.assertEqual(self.request("POST", "/api/goodnight", {}, cookie)[0], 400)
+        self.assertEqual(self.request("POST", "/api/goodnight", {"sleep": "yes"}, cookie)[0], 400)
+        self.assertEqual(self.request("POST", "/api/goodnight", {"living": True})[0], 401)
+        self.assertEqual(self.calls, [])
+
+    def test_options(self):
+        cookie = self.login()
+        status, body, _ = self.request("GET", "/api/goodnight", None, cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(body) - {"ok"}, {"bedroom", "peak", "lights"})

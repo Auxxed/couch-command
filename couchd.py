@@ -24,6 +24,7 @@ import hashlib
 import hmac
 import http.client
 import http.server
+import fcntl
 import ipaddress
 import json
 import math
@@ -1153,6 +1154,314 @@ def switch_input(target):
     return result
 
 
+# --- Goodnight ----------------------------------------------------------------------------
+# One tap at bedtime: each part the phone ticked runs on its own, so one that fails (a TV
+# that doesn't answer) never stops the rest, and a part that is already off is left alone.
+GOODNIGHT_PARTS = ("living", "bedroom", "peak", "lights", "sleep")
+LIGHTS_PLUGIN = os.path.join(HOME, ".config/omarchy/plugins/auxxed.lights")
+SLEEP_DELAY = 4.0  # long enough for the phone to see "done" before the PC sleeps
+
+
+def goodnight_options():
+    """What Goodnight can reach on this PC, so the phone only offers those."""
+    return {"bedroom": bool(onn_host()), "peak": os.path.exists(PEAK_SOCKET),
+            "lights": os.path.isdir(LIGHTS_PLUGIN)}
+
+
+def living_off(cfg, step):
+    in_use = ((streaming() and stream_room() != "bedroom") or tv_display_on() or os.path.exists(TV_FLAG)
+              or audio_target() == "tv" or os.path.exists(PICTURE_FLAG) or party_running())
+    online = bool(tv_status().get("online"))
+    if in_use:
+        back_to_desk(cfg, tv_off=online)(step)
+    elif online:
+        step("Turning the TV off")
+        tv("off")
+
+
+def bedroom_off(cfg, step):
+    if streaming() and stream_room() == "bedroom":
+        step("Ending the bedroom stream")
+        end_stream(cfg, room="bedroom")
+    tv_state = roku_status(cfg, 0)
+    if tv_state.get("online") and tv_state.get("power") and tv_state.get("power") not in ("PowerOn", "DisplayOff"):
+        return  # the bedroom TV is already in standby
+    step("Turning the bedroom TV off")
+    bedroom_power(cfg, "off")
+
+
+def peak_night():
+    try:
+        st = _peak_status()
+    except PeakError:
+        return  # QuickPuff isn't running, or no Peak is connected
+    if st.get("operating_state_id") in PEAK_HEATING:
+        peak_stop()
+    if st.get("lantern") is True:
+        peak_request("stop_lantern")
+
+
+def lights_off():
+    ok, out = run(["omarchy-shell", "lights", "off"])
+    if not ok:
+        raise RuntimeError(out.splitlines()[0][:80] if out else "no answer")
+
+
+def goodnight(cfg, parts):
+    def scene(step):
+        failed = []
+
+        def attempt(label, what, fn):
+            step(label)
+            try:
+                fn()
+            except Exception as e:  # keep going: the other parts still need turning off
+                failed.append(f"{what} ({str(e)[:80] or e.__class__.__name__})")
+
+        if parts.get("living"):
+            attempt("Living room", "living room", lambda: living_off(cfg, step))
+        if parts.get("bedroom") and onn_host():
+            attempt("Bedroom", "bedroom TV", lambda: bedroom_off(cfg, step))
+        if parts.get("peak"):
+            attempt("Settling the Peak", "Peak", peak_night)
+        if parts.get("lights"):
+            attempt("Desk lights off", "desk lights", lights_off)
+        if parts.get("sleep"):
+            step("Sleeping the PC")
+            threading.Timer(SLEEP_DELAY, lambda: run(["systemctl", "suspend"])).start()
+        if failed:
+            raise RuntimeError("didn't turn off: " + "; ".join(failed))
+    return scene
+
+
+# --- PC touchpad and keyboard ---------------------------------------------------------------
+# The phone's PC tab drives a virtual mouse and keyboard made through /dev/uinput (the
+# desktop session has access to it). The phone only ever sends numbers, a button name, a key
+# name from PC_KEYS, or text that is typed key by key with the desk's US layout, so nothing
+# it sends reaches a shell. The device is made on first use and lives as long as couchd.
+UINPUT = "/dev/uinput"
+EV_SYN, EV_KEY, EV_REL = 0, 1, 2
+REL_X, REL_Y, REL_HWHEEL, REL_WHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES = 0, 1, 6, 8, 11, 12
+UI_SET_EVBIT, UI_SET_KEYBIT, UI_SET_RELBIT = 0x40045564, 0x40045565, 0x40045566
+UI_DEV_SETUP, UI_DEV_CREATE = 0x405C5503, 0x5501  # struct uinput_setup is 92 bytes
+BUS_VIRTUAL = 0x06
+PC_BUTTONS = {"left": 0x110, "right": 0x111, "middle": 0x112}
+PC_KEYS = {"esc": 1, "backspace": 14, "tab": 15, "enter": 28, "space": 57, "home": 102, "up": 103,
+           "left": 105, "right": 106, "end": 107, "down": 108, "delete": 111, "super": 125}
+KEY_SHIFT = 42
+WHEEL_NOTCH = 120  # hi-res wheel units per classic wheel click
+TEXT_MAX = 500
+
+
+def _us_keymap():
+    keys = {}
+    for i, ch in enumerate("1234567890"):
+        keys[ch] = (2 + i, False)
+    for row, first in (("qwertyuiop", 16), ("asdfghjkl", 30), ("zxcvbnm", 44)):
+        for i, ch in enumerate(row):
+            keys[ch] = (first + i, False)
+            keys[ch.upper()] = (first + i, True)
+    plain = {"-": 12, "=": 13, "[": 26, "]": 27, ";": 39, "'": 40, "`": 41, "\\": 43,
+             ",": 51, ".": 52, "/": 53, " ": 57, "\t": 15, "\n": 28}
+    shifted = {"!": 2, "@": 3, "#": 4, "$": 5, "%": 6, "^": 7, "&": 8, "*": 9, "(": 10, ")": 11,
+               "_": 12, "+": 13, "{": 26, "}": 27, ":": 39, '"': 40, "~": 41, "|": 43,
+               "<": 51, ">": 52, "?": 53}
+    keys.update({ch: (code, False) for ch, code in plain.items()})
+    keys.update({ch: (code, True) for ch, code in shifted.items()})
+    return keys
+
+
+KEYMAP = _us_keymap()
+
+
+class VirtualInput:
+    """One uinput device with a mouse's buttons, axes and wheels plus a keyboard's keys."""
+
+    def __init__(self, path=UINPUT):
+        self.path = path
+        self.lock = threading.Lock()
+        self.fd = None
+        self.wheel = [0, 0]  # hi-res remainders that haven't added up to a whole click yet
+
+    def _open(self):
+        if self.fd is not None:
+            return
+        try:
+            fd = os.open(self.path, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as e:
+            raise RuntimeError(f"can't make a virtual mouse ({e.strerror or e})") from None
+        try:
+            for ev in (EV_KEY, EV_REL):
+                fcntl.ioctl(fd, UI_SET_EVBIT, ev)
+            for code in (REL_X, REL_Y, REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES):
+                fcntl.ioctl(fd, UI_SET_RELBIT, code)
+            keys = set(PC_BUTTONS.values()) | set(PC_KEYS.values()) | {c for c, _ in KEYMAP.values()} | {KEY_SHIFT}
+            for code in sorted(keys):
+                fcntl.ioctl(fd, UI_SET_KEYBIT, code)
+            fcntl.ioctl(fd, UI_DEV_SETUP, struct.pack("HHHH80sI", BUS_VIRTUAL, 0, 0, 1, b"Couch Command touchpad", 0))
+            fcntl.ioctl(fd, UI_DEV_CREATE)
+        except OSError as e:
+            os.close(fd)
+            raise RuntimeError(f"can't make a virtual mouse ({e.strerror or e})") from None
+        self.fd = fd
+        time.sleep(0.2)  # let the compositor take the new device before its first event
+
+    def _send(self, events):
+        """events: a list of reports, each a list of (type, code, value); SYN after each."""
+        data = b"".join(b"".join(struct.pack("llHHi", 0, 0, t, c, v) for t, c, v in report)
+                        + struct.pack("llHHi", 0, 0, EV_SYN, 0, 0) for report in events)
+        with self.lock:
+            self._open()
+            try:
+                os.write(self.fd, data)
+            except OSError as e:
+                raise RuntimeError(f"the virtual mouse stopped answering ({e.strerror or e})") from None
+
+    def move(self, dx=0, dy=0, wheel=0, hwheel=0):
+        report = []
+        if dx:
+            report.append((EV_REL, REL_X, dx))
+        if dy:
+            report.append((EV_REL, REL_Y, dy))
+        for i, (amount, hi, lo) in enumerate(((wheel, REL_WHEEL_HI_RES, REL_WHEEL),
+                                              (hwheel, REL_HWHEEL_HI_RES, REL_HWHEEL))):
+            if not amount:
+                continue
+            report.append((EV_REL, hi, amount))
+            self.wheel[i] += amount
+            clicks = int(self.wheel[i] / WHEEL_NOTCH)
+            if clicks:
+                report.append((EV_REL, lo, clicks))
+                self.wheel[i] -= clicks * WHEEL_NOTCH
+        if report:
+            self._send([report])
+
+    def button(self, name, action="click"):
+        code = PC_BUTTONS[name]
+        if action == "click":
+            self._send([[(EV_KEY, code, 1)], [(EV_KEY, code, 0)]])
+        else:
+            self._send([[(EV_KEY, code, 1 if action == "down" else 0)]])
+
+    def release(self):
+        """Lets go of every button and Shift, in case the phone dropped a release."""
+        if self.fd is not None:
+            self._send([[(EV_KEY, code, 0) for code in (*PC_BUTTONS.values(), KEY_SHIFT)]])
+
+    def key(self, name):
+        code = PC_KEYS[name]
+        self._send([[(EV_KEY, code, 1)], [(EV_KEY, code, 0)]])
+
+    def text(self, text):
+        """Types what the US layout can type; returns how many characters it skipped."""
+        skipped = 0
+        for ch in text.replace("\r\n", "\n"):
+            if ch not in KEYMAP:
+                skipped += 1
+                continue
+            code, shift = KEYMAP[ch]
+            reports = [[(EV_KEY, KEY_SHIFT, 1)]] if shift else []
+            reports += [[(EV_KEY, code, 1)], [(EV_KEY, code, 0)]]
+            if shift:
+                reports.append([(EV_KEY, KEY_SHIFT, 0)])
+            self._send(reports)
+            time.sleep(0.006)  # some games drop keys that come faster than a person types
+        return skipped
+
+
+PC_INPUT = VirtualInput()
+_pointer_home = {"pos": None}  # where the pointer was on the desk before the PC tab took it
+
+
+def monitors():
+    ok, out = run(["hyprctl", "monitors", "-j"])
+    try:
+        return json.loads(out) if ok else []
+    except ValueError:
+        return []
+
+
+def tv_screen():
+    """The screen the TV shows: a stream's virtual screen, else the TV itself over the cable."""
+    mons = monitors()
+    return (next((m for m in mons if m.get("name") == STREAM_SCREEN), None)
+            or next((m for m in mons if m.get("description", "").startswith(TV_DESC)), None))
+
+
+def _logical_box(m):
+    scale = m.get("scale") or 1
+    w, h = m.get("width", 0) / scale, m.get("height", 0) / scale
+    if m.get("transform", 0) % 2:
+        w, h = h, w
+    return m.get("x", 0), m.get("y", 0), w, h
+
+
+def cursor_pos():
+    ok, out = run(["hyprctl", "cursorpos", "-j"])
+    try:
+        pos = json.loads(out) if ok else None
+        return (float(pos["x"]), float(pos["y"])) if pos else None
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def move_cursor(x, y):
+    run(["hyprctl", "dispatch", f"hl.dsp.cursor.move({{ x = {int(x)}, y = {int(y)} }})"])
+
+
+def pointer_to_tv(on):
+    """The PC tab moves the pointer onto whatever the TV shows, and back where it was after."""
+    screen = tv_screen()
+    pos = cursor_pos()
+    box = _logical_box(screen) if screen else None
+    inside = bool(box and pos and box[0] <= pos[0] < box[0] + box[2] and box[1] <= pos[1] < box[1] + box[3])
+    if on:
+        if not box:
+            return {"screen": "desk"}
+        if not inside:
+            _pointer_home["pos"] = pos
+            move_cursor(box[0] + box[2] / 2, box[1] + box[3] / 2)
+        return {"screen": "tv"}
+    PC_INPUT.release()
+    home, _pointer_home["pos"] = _pointer_home["pos"], None
+    if home and (inside or not box):
+        move_cursor(*home)
+    return {"screen": "desk"}
+
+
+def _clamped(data, key, limit):
+    value = data.get(key, 0)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{key} must be a number")
+    return max(-limit, min(limit, int(round(value))))
+
+
+def pc_route(path, data):
+    if path == "/api/pc/move":
+        PC_INPUT.move(_clamped(data, "dx", 4000), _clamped(data, "dy", 4000),
+                      _clamped(data, "wheel", 12000), _clamped(data, "hwheel", 12000))
+        return {}
+    if path == "/api/pc/button":
+        button, action = data.get("button"), data.get("action", "click")
+        if button not in PC_BUTTONS or action not in ("click", "down", "up"):
+            raise ValueError("unknown mouse button")
+        PC_INPUT.button(button, action)
+        return {}
+    if path == "/api/pc/key":
+        if data.get("key") not in PC_KEYS:
+            raise ValueError("unknown key")
+        PC_INPUT.key(data["key"])
+        return {}
+    if path == "/api/pc/text":
+        text = data.get("text")
+        if not isinstance(text, str) or not 0 < len(text) <= TEXT_MAX:
+            raise ValueError(f"text is 1 to {TEXT_MAX} characters")
+        return {"skipped": PC_INPUT.text(text)}
+    if path == "/api/pc/pointer":
+        return pointer_to_tv(bool(data.get("tv")))
+    return None
+
+
 # --- Puffco Peak, through the QuickPuff daemon ------------------------------------------
 # One short connection per question to QuickPuff's socket (newline-delimited JSON).
 # The user's rule: the phone may never start a heat cycle. So couchd knows a fixed
@@ -2236,6 +2545,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.json(self.state())
         if path == "/api/peak":
             return self.json({"ok": True, "peak": peak_card()})
+        if path == "/api/goodnight":
+            return self.json({"ok": True, **goodnight_options()})
         if path == "/api/games":
             fresh = "fresh" in urllib.parse.urlsplit(self.path).query
             games = [{k: g[k] for k in ("id", "name", "source")} | {"art": bool(g["art"])}
@@ -2488,6 +2799,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return {}
         if path == "/api/party":
             if not JOB.start("Party Night", party_night(cfg)):
+                raise RuntimeError("already busy with " + JOB.snapshot()["name"])
+            return {}
+        if path.startswith("/api/pc/"):
+            return pc_route(path, data)
+        if path == "/api/goodnight":
+            parts = {k: data.get(k, False) for k in GOODNIGHT_PARTS}
+            if not all(isinstance(v, bool) for v in parts.values()):
+                raise ValueError("Goodnight parts are true or false")
+            if not any(parts.values()):
+                raise ValueError("nothing ticked")
+            if not JOB.start("Goodnight", goodnight(cfg, parts)):
                 raise RuntimeError("already busy with " + JOB.snapshot()["name"])
             return {}
         if path == "/api/desk":

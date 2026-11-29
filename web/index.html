@@ -42,6 +42,9 @@
         <svg viewBox="0 0 24 24"><path d="M7 8h10a5 5 0 0 1 4.8 6.4l-.6 2A3 3 0 0 1 16 17l-2-2h-4l-2 2a3 3 0 0 1-5.2-.6l-.6-2A5 5 0 0 1 7 8z"/><path d="M8 11v3M6.5 12.5h3M15.5 11.5h.01M17.5 13.5h.01"/></svg>
         <span id="gn-label">Game Night</span>
       </button>
+      <button class="night-btn" id="btn-goodnight" aria-label="Goodnight" aria-haspopup="dialog">
+        <svg viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></svg>
+      </button>
       <button class="power" data-tv="power" aria-label="TV power">
         <svg viewBox="0 0 24 24"><path d="M12 3v9M6.3 6.3a8 8 0 1 0 11.4 0"/></svg>
       </button>
@@ -226,6 +229,34 @@
         </div>
         <div class="games" id="games"></div>
       </section>
+
+      <!-- PC: touchpad and keyboard for the PC (on the TV when Game Night is on) -->
+      <section class="tab pc-tab" id="tab-pc" hidden>
+        <p class="pc-where" id="pc-where">Pointer on the desk</p>
+        <div class="touchpad" id="touchpad" aria-label="Touchpad">
+          <span class="tp-hint">Drag to move · tap to click · tap twice and hold to drag<br>Two fingers: scroll, or tap to right-click</span>
+        </div>
+        <div class="tp-buttons">
+          <button data-pcbtn="left">Left</button>
+          <button data-pcbtn="right">Right</button>
+        </div>
+        <div class="tp-keys" id="tp-keys">
+          <button data-pckey="esc">Esc</button>
+          <button data-pckey="tab">Tab</button>
+          <button data-pckey="super">Super</button>
+          <button data-pckey="backspace" aria-label="Backspace">⌫</button>
+          <button data-pckey="enter">Enter</button>
+          <button data-pckey="left" aria-label="Left arrow">←</button>
+          <button data-pckey="up" aria-label="Up arrow">↑</button>
+          <button data-pckey="down" aria-label="Down arrow">↓</button>
+          <button data-pckey="right" aria-label="Right arrow">→</button>
+        </div>
+        <form class="type" id="pc-type-form" autocomplete="off">
+          <input id="pc-type-text" type="text" placeholder="Type on the PC…" maxlength="500" enterkeyhint="send"
+                 autocapitalize="off" autocorrect="off" spellcheck="false">
+          <button type="submit">Send</button>
+        </form>
+      </section>
     </main>
 
     <nav class="tabs">
@@ -236,6 +267,10 @@
       <button data-tab="games">
         <svg viewBox="0 0 24 24"><path d="M7 8h10a5 5 0 0 1 4.8 6.4l-.6 2A3 3 0 0 1 16 17l-2-2h-4l-2 2a3 3 0 0 1-5.2-.6l-.6-2A5 5 0 0 1 7 8z"/><path d="M8 11v3M6.5 12.5h3"/></svg>
         Games
+      </button>
+      <button data-tab="pc">
+        <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M3 12h18M12 12v4M8 20h8"/></svg>
+        PC
       </button>
     </nav>
   </section>
@@ -309,6 +344,31 @@
         </div>
       </div>
       <button class="link" id="tv-close">Close</button>
+    </div>
+  </div>
+
+  <!-- Goodnight sheet: turns off what's ticked; the choices stay on this phone -->
+  <div class="sheet-backdrop" id="night-sheet" hidden>
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="night-title">
+      <h2 id="night-title">Goodnight</h2>
+      <p class="muted">Turns off what's ticked. Anything already off is left alone.</p>
+      <button class="toggle" data-night="living" aria-pressed="true">
+        <span><b>Living room TV</b><small>Ends Game Night, sound back to the desk</small></span><i></i>
+      </button>
+      <button class="toggle" data-night="bedroom" aria-pressed="true" hidden>
+        <span><b>Bedroom TV</b><small>Ends a bedroom stream, sleeps the onn</small></span><i></i>
+      </button>
+      <button class="toggle" data-night="peak" aria-pressed="true" hidden>
+        <span><b>Peak</b><small>Stops heating, lantern off</small></span><i></i>
+      </button>
+      <button class="toggle" data-night="lights" aria-pressed="true" hidden>
+        <span><b>Desk lights</b><small>RGB off</small></span><i></i>
+      </button>
+      <button class="toggle" data-night="sleep" aria-pressed="false">
+        <span><b>Sleep the PC</b><small>The phone can't wake it again</small></span><i></i>
+      </button>
+      <button class="primary" id="btn-night-go">Goodnight</button>
+      <button class="link" id="night-close">Close</button>
     </div>
   </div>
 
