@@ -2165,7 +2165,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.static(path)
         if path == "/api/me":
             me = {"ok": True, "authed": self.authed()}
-            if self.client_address[0] in ("127.0.0.1", "::1"):
+            if self.client_address[0] in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
                 # For couch-update on this PC: don't restart in the middle of a scene.
                 me["busy"] = JOB.snapshot()["running"]
             return self.json(me)

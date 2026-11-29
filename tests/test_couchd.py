@@ -517,10 +517,19 @@ class Server(WebCase):
 
     def test_dual_stack_server_binds(self):
         srv = couchd.bind_server(0)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
         try:
             port = srv.server_address[1]
             self.assertGreater(port, 0)
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c.request("GET", "/api/me")
+            data = json.loads(c.getresponse().read())
+            c.close()
+            self.assertIs(data["ok"], True)
+            self.assertIn("busy", data)  # IPv4-mapped ::ffff:127.0.0.1 still counts as loopback
         finally:
+            srv.shutdown()
             srv.server_close()
 
 
