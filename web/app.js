@@ -1624,8 +1624,10 @@ $$(".tabs button").forEach((b) => b.addEventListener("click", () => {
   $("#tab-remote").hidden = tab !== "remote";
   $("#tab-games").hidden = tab !== "games";
   $("#tab-pc").hidden = tab !== "pc";
+  $("#tab-agents").hidden = tab !== "agents";
   $("main").classList.toggle("pc-mode", tab === "pc");
   if (tab === "games") loadGames();
+  if (tab === "agents") loadAgents();
   if (tab === "pc" && was !== "pc") pointerHere(true);
   if (was === "pc" && tab !== "pc") pointerHere(false);
 }));
@@ -1805,6 +1807,102 @@ $("#pc-type-form").addEventListener("submit", async (e) => {
 });
 
 // --- Goodnight ---------------------------------------------------------------
+
+// --- Agents ------------------------------------------------------------------
+
+let claudeBusy = false;
+
+function el(tag, cls = "", text = "") {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text) node.textContent = text;
+  return node;
+}
+
+function untilText(iso) {
+  const ms = Date.parse(iso) - Date.now();
+  if (!(ms > 0)) return "";
+  const min = Math.round(ms / 60000);
+  if (min < 60) return `resets in ${min} min`;
+  const h = Math.floor(min / 60);
+  if (h < 24) return `resets in ${h}h ${min % 60 ? `${min % 60}m` : ""}`.trim();
+  const d = Math.round(h / 24);
+  return `resets in ${d} day${d > 1 ? "s" : ""}`;
+}
+
+function renderClaude(c) {
+  const toggle = $("#claude-toggle");
+  toggle.setAttribute("aria-pressed", String(!!c.on));
+  toggle.disabled = claudeBusy;
+  $("#claude-sub").textContent = claudeBusy ? (c.on ? "Turning off…" : "Starting…")
+    : !c.on ? "Off" : c.ready ? `On in ${c.folder}` : "Connecting…";
+  const open = $("#claude-open");
+  open.hidden = !(c.on && c.ready && c.link);
+  if (c.link) open.href = c.link;
+  $("#claude-note").textContent = c.on
+    ? `Sessions you start in the Claude app run on the PC in ${c.folder}, in ${c.mode} mode like at the desk. Stays on until you turn it off; needs the PC awake.`
+    : "Runs Claude Code on the PC so the Claude app can start sessions there. Needs the PC awake.";
+}
+
+function renderUsage(list) {
+  const box = $("#agent-usage");
+  box.replaceChildren();
+  if (!list.length) {
+    box.innerHTML = '<p class="muted">No usage yet. The Agents widget on the bar collects it.</p>';
+    return;
+  }
+  for (const a of list) {
+    const card = el("div", "usage-card");
+    const head = el("div", "usage-head");
+    head.append(el("b", "", a.name), el("small", "", [a.tier, a.age > 1800 ? `${Math.round(a.age / 60)} min old` : ""].filter(Boolean).join(" · ")));
+    card.append(head);
+    for (const l of a.limits) {
+      const pct = Math.round(l.percent * 100);
+      const row = el("div", "meter" + (l.percent >= 0.9 ? " high" : ""));
+      const top = el("div", "meter-top");
+      top.append(el("span", "", l.label), el("em", "", `${pct}%`));
+      const bar = el("i");
+      const fill = el("b");
+      fill.style.width = `${Math.max(pct, 1)}%`;
+      bar.append(fill);
+      row.append(top, bar);
+      const until = untilText(l.resetsAt);
+      if (until) row.append(el("small", "", until));
+      card.append(row);
+    }
+    box.append(card);
+  }
+}
+
+async function loadAgents() {
+  try {
+    const r = await api("/api/agents");
+    renderClaude(r.claude);
+    renderUsage(r.usage || []);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+$("#claude-toggle").addEventListener("click", async () => {
+  if (claudeBusy) return;
+  buzz();
+  const on = $("#claude-toggle").getAttribute("aria-pressed") !== "true";
+  claudeBusy = true;
+  renderClaude({ on: !on });
+  try {
+    const r = await api("/api/agents/claude", { on });
+    claudeBusy = false;
+    renderClaude(r.claude);
+    toast(on ? (r.claude.ready ? "Claude is ready in the app" : "Claude is still connecting") : "Claude is off");
+  } catch (e) {
+    claudeBusy = false;
+    toast(e.message, true);
+    loadAgents();
+  }
+});
+
+setInterval(() => { if (tab === "agents" && !document.hidden && !claudeBusy) loadAgents(); }, 30000);
 
 const NIGHT_KEY = "cc_goodnight";
 const NIGHT_DEFAULT = { living: true, bedroom: true, peak: true, lights: true, sleep: false };

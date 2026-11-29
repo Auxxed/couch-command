@@ -257,6 +257,20 @@
           <button type="submit">Send</button>
         </form>
       </section>
+
+      <!-- Agents: Claude Code Remote Control on the PC, and usage from the Agents bar plugin -->
+      <section class="tab" id="tab-agents" hidden>
+        <h3>Claude</h3>
+        <div class="agent-remote">
+          <button class="toggle" id="claude-toggle" aria-pressed="false">
+            <span><b>Claude on your phone</b><small id="claude-sub">Off</small></span><i></i>
+          </button>
+          <a class="primary claude-open" id="claude-open" target="_blank" rel="noopener" hidden>Open in the Claude app</a>
+          <p class="muted agent-note" id="claude-note">Runs Claude Code on the PC so the Claude app can start sessions there. Needs the PC awake.</p>
+        </div>
+        <h3>Usage</h3>
+        <div class="usage-list" id="agent-usage"><p class="muted">Loading…</p></div>
+      </section>
     </main>
 
     <nav class="tabs">
@@ -271,6 +285,10 @@
       <button data-tab="pc">
         <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M3 12h18M12 12v4M8 20h8"/></svg>
         PC
+      </button>
+      <button data-tab="agents">
+        <svg viewBox="0 0 24 24"><path d="M12 3v18M4.2 7.5l15.6 9M4.2 16.5l15.6-9"/></svg>
+        Agents
       </button>
     </nav>
   </section>
@@ -365,7 +383,7 @@
         <span><b>Desk lights</b><small>RGB off</small></span><i></i>
       </button>
       <button class="toggle" data-night="sleep" aria-pressed="false">
-        <span><b>Sleep the PC</b><small>The phone can't wake it again</small></span><i></i>
+        <span><b>Sleep the PC</b><small>Wake it with a Wake-on-LAN app</small></span><i></i>
       </button>
       <button class="primary" id="btn-night-go">Goodnight</button>
       <button class="link" id="night-close">Close</button>

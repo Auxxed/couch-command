@@ -15,6 +15,7 @@ import os
 import re
 import socket
 import sqlite3
+import shutil
 import struct
 import sys
 import tempfile
@@ -1917,3 +1918,105 @@ class Goodnight(WebCase):
         status, body, _ = self.request("GET", "/api/goodnight", None, cookie)
         self.assertEqual(status, 200)
         self.assertEqual(set(body) - {"ok"}, {"bedroom", "peak", "lights"})
+
+
+class Agents(WebCase):
+    """Agents tab: Claude Remote Control as a user unit, and the Agents plugin's usage records."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = os.path.join(TMP, "agents")
+        shutil.rmtree(self.root, ignore_errors=True)
+        self.usage = os.path.join(self.root, "usage")
+        self.home = os.path.join(self.root, "claude")
+        self.work = os.path.join(self.root, "Work")
+        for d in (self.usage, self.home, self.work):
+            os.makedirs(d)
+        self.saved = (couchd.AGENT_USAGE, couchd.CLAUDE_HOME, couchd.run, couchd.load_config)
+        couchd.AGENT_USAGE, couchd.CLAUDE_HOME = self.usage, self.home
+        self.calls, self.unit = [], {"state": "inactive", "pid": 0}
+        real_load = couchd.load_config
+        couchd.load_config = lambda: real_load() | {"claude_dir": self.work, "claude_mode": "auto"}
+
+        def fake_run(cmd, timeout=10):
+            self.calls.append(cmd)
+            if cmd[:3] == ["systemctl", "--user", "show"]:
+                return True, f"ActiveState={self.unit['state']}\nMainPID={self.unit['pid']}\n"
+            if cmd[0] == "systemd-run":
+                self.unit.update(state="active", pid=4242)
+                self.write_pointer(4242)
+            if cmd[:3] == ["systemctl", "--user", "stop"]:
+                self.unit.update(state="inactive", pid=0)
+            return True, ""
+        couchd.run = fake_run
+
+    def tearDown(self):
+        couchd.AGENT_USAGE, couchd.CLAUDE_HOME, couchd.run, couchd.load_config = self.saved
+        super().tearDown()
+
+    def write_pointer(self, pid, env="env_01ABC"):
+        d = os.path.join(self.home, "projects", re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(self.work)))
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "bridge-pointer.json"), "w") as f:
+            json.dump({"environmentId": env, "pid": pid, "dir": self.work}, f)
+
+    def record(self, name, **rec):
+        with open(os.path.join(self.usage, name + ".json"), "w") as f:
+            json.dump({"id": name, "name": name.title(), "ready": True,
+                       "updatedAt": "2026-11-29T07:00:00+00:00"} | rec, f)
+
+    def test_usage_ready_agents_claude_first_and_no_repeats(self):
+        weekly = {"label": "Weekly", "title": "Shared Weekly", "percent": 0.18, "resetsAt": "2026-12-03T16:56:06Z"}
+        self.record("grok", limits=[weekly, {"label": "Chat", "percent": 0.11, "resetsAt": ""}])
+        self.record("grok-bot", limits=[weekly])                       # only Grok's pool again
+        self.record("claude", tierLabel="Max 5x", limits=[{"label": "Session (5-hour)", "percent": 1.4}])
+        self.record("codex", ready=False, limits=[{"label": "x", "percent": 0.5}])  # not signed in
+        self.record("cursor", limits=[])                               # nothing to show
+        with open(os.path.join(self.usage, "broken.json"), "w") as f:
+            f.write("{not json")
+        usage = couchd.agent_usage(now=datetime_ts("2026-11-29T07:10:00+00:00"))
+        self.assertEqual([a["id"] for a in usage], ["claude", "grok"])
+        self.assertEqual(usage[0]["limits"][0]["percent"], 1.0)        # clamped
+        self.assertEqual(usage[0]["age"], 600)
+        self.assertEqual(usage[1]["limits"][0]["label"], "Shared Weekly")
+
+    def test_claude_link_only_from_the_running_server(self):
+        cfg = couchd.load_config()
+        self.write_pointer(999)                                        # an old server's record
+        self.assertEqual(couchd.claude_remote(cfg), {"on": False, "ready": False,
+                                                     "folder": self.work, "mode": "auto"})
+        self.unit.update(state="active", pid=999)
+        state = couchd.claude_remote(cfg)
+        self.assertEqual(state["link"], "https://claude.ai/code?environment=env_01ABC")
+        self.write_pointer(999, env="env_1?x=<script>")
+        self.assertFalse(couchd.claude_remote(cfg)["ready"])
+
+    def test_turn_on_and_off_from_the_phone(self):
+        cookie = self.login()
+        status, body, _ = self.request("POST", "/api/agents/claude", {"on": True}, cookie)
+        self.assertEqual(status, 200)
+        self.assertTrue(body["claude"]["ready"])
+        start = next(c for c in self.calls if c[0] == "systemd-run")
+        self.assertIn(f"WorkingDirectory={os.path.realpath(self.work)}", start)
+        self.assertIn("StandardOutput=null", start)
+        self.assertEqual(start[-4:], ["claude", "remote-control", "--permission-mode", "auto"])
+        # On again: no second server.
+        self.request("POST", "/api/agents/claude", {"on": True}, cookie)
+        self.assertEqual(sum(c[0] == "systemd-run" for c in self.calls), 1)
+        status, body, _ = self.request("POST", "/api/agents/claude", {"on": False}, cookie)
+        self.assertEqual((status, body["claude"]["on"]), (200, False))
+        self.assertIn(["systemctl", "--user", "stop", couchd.CLAUDE_UNIT], self.calls)
+
+    def test_refusals(self):
+        cookie = self.login()
+        self.assertEqual(self.request("POST", "/api/agents/claude", {"on": "yes"}, cookie)[0], 400)
+        self.assertEqual(self.request("POST", "/api/agents/claude", {"on": True})[0], 401)
+        self.assertEqual(self.request("GET", "/api/agents")[0], 401)
+        couchd.load_config = lambda: self.saved[3]() | {"claude_dir": self.work, "claude_mode": "yolo"}
+        self.assertEqual(self.request("POST", "/api/agents/claude", {"on": True}, cookie)[0], 400)
+        self.assertFalse(any(c[0] == "systemd-run" for c in self.calls))
+
+
+def datetime_ts(iso):
+    import datetime
+    return datetime.datetime.fromisoformat(iso).timestamp()

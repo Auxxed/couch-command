@@ -15,11 +15,13 @@ A phone remote for the living room and the bedroom, served from the PC on the ho
   handoff and an **End & TV off** option.
 - **Peak:** a Puffco Peak card under the Streamer apps, when QuickPuff runs on the PC (see below).
 - **PC tab:** a touchpad and keyboard for the PC (see below).
+- **Agents tab:** turns Claude Code Remote Control on the PC on and off, so the Claude app on the
+  phone can start sessions that run on the PC, plus usage meters (see below).
 - **Goodnight:** the moon at the top opens a sheet that turns off, in one tap, whatever is ticked:
   the living-room TV (ending Game Night and sending the sound back to the desk), the bedroom TV
   (ending a bedroom stream), the Peak (stops heating, lantern off) and the desk lights
-  (`omarchy-shell lights off`). Sleeping the PC is there too, off by default, since the phone can't
-  wake it again. Each part runs on its own, so a TV that doesn't answer doesn't stop the rest; the
+  (`omarchy-shell lights off`). Sleeping the PC is there too, off by default; a Wake-on-LAN app on
+  the phone wakes it again (see Waking the PC). Each part runs on its own, so a TV that doesn't answer doesn't stop the rest; the
   sheet only shows the bedroom, Peak and lights when this PC has them. The ticks stay on the phone.
 - **Bedroom:** the switch at the top of the Remote tab moves the whole remote (including Game Night
   streaming, Now Playing, and link opening) to the bedroom's onn. 4K box on the Hisense Roku TV.
@@ -67,6 +69,34 @@ A touchpad and keyboard for the PC, for the moments a game launcher or a login w
   the middle of that screen, and leaving the tab puts it back on the desk where it was.
 - Uses a virtual mouse and keyboard made through `/dev/uinput` ("Couch Command touchpad"), which
   the desktop session can write to. It's made on first use and goes away when couchd stops.
+
+## Agents tab
+
+- **Claude on your phone** runs `claude remote-control --permission-mode <claude_mode>` in
+  `claude_dir` (config; `~/Work` and `auto` by default, the mode `omarchy agent` starts Claude in)
+  as the user unit `couch-claude-remote`, so the Claude app (or claude.ai/code) can start sessions
+  that run on the PC. Its screen output goes nowhere (it redraws a status line several times a
+  second); the link to open it comes from Claude's own `~/.claude/projects/<folder>/bridge-pointer.json`,
+  and only while that names the running server. It stays on until turned off, and needs the PC awake.
+  The sessions are only reachable from the Claude account signed in on the PC.
+- **Usage** shows the limits Omarchy's Agents bar widget writes to
+  `~/.local/state/omarchy/agents/usage/`, for agents that are signed in and have limits. An agent
+  that only repeats limits another one shows (Grok Bot, which shares Grok's pool) is left out.
+
+## Waking the PC
+
+Couch Command runs on the PC, so it's gone while the PC sleeps. A phone's browser can't send a
+wake packet, so a Wake-on-LAN app does it: MAC `18:c0:4d:8f:1e:28`, broadcast `10.0.0.255`, port 9,
+on the home Wi-Fi (not over Tailscale: a sleeping PC isn't on the tailnet). Couch Command answers
+again a few seconds after the PC wakes.
+
+What makes it work (set up 2026-11-29):
+- NetworkManager: `nmcli connection modify "Wired connection 1" 802-3-ethernet.wake-on-lan magic`
+  (undo: `... wake-on-lan default`).
+- The PCIe root port in front of the Intel NIC (`0000:00:1b.2`, ACPI `RP19`) may wake the PC:
+  `/etc/udev/rules.d/90-wake-on-lan-rp19.rules` (undo: delete it and reboot).
+- Waking from a full shutdown (not sleep) also needs the BIOS's wake-on-LAN / "Power On By PCI-E"
+  on and ErP off.
 
 ## Peak
 
@@ -175,6 +205,9 @@ In `~/.local/state/couch-command/config.json`:
 - `ps5_input`: the TV input the PS5 is on. Found by itself: the LG names that input after the PS5
   over HDMI-CEC ("PS5", "PlayStation 5"), and the last one seen is kept here for when the PS5
   rests and the name goes away. Set it by hand (`HDMI_3`) if the TV never names it.
+- `claude_dir`: where Claude Remote Control runs (`~/Work`).
+- `claude_mode`: its permission mode for new sessions (`auto`; also `default`, `acceptEdits`,
+  `plan`, `dontAsk`, `bypassPermissions`).
 
 The display flag and audio profiles match `~/.local/bin/video-toggle-tv` and `audio-toggle-tv`.
 

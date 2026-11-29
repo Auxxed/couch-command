@@ -24,6 +24,7 @@ import hashlib
 import hmac
 import http.client
 import http.server
+import datetime
 import fcntl
 import ipaddress
 import json
@@ -73,7 +74,10 @@ DEFAULTS = {"pc_input": "HDMI_2", "streamer_input": "HDMI_1", "ps5_input": "",
             # Game Night: "stream" (Sunshine -> Moonlight on the Streamer, no cable) or "hdmi".
             "game_night": "stream", "stream_app": "Steam",
             # The TV's picture on the Streamer's input during a stream, and the one to put back.
-            "stream_picture": "game", "movie_picture": "filmMaker"}
+            "stream_picture": "game", "movie_picture": "filmMaker",
+            # Agents tab: where Claude Code Remote Control runs, and its permission mode (the same
+            # one `omarchy agent` starts Claude with at the desk).
+            "claude_dir": "~/Work", "claude_mode": "auto"}
 # The LG names an HDMI input after the device on it (over HDMI-CEC): "PS5", "PlayStation 5".
 PS5_LABEL = re.compile(r"\bps ?5\b|playstation", re.I)
 KEYS = {"up", "down", "left", "right", "ok", "back", "home", "settings", "playpause", "next", "previous"}
@@ -1232,6 +1236,124 @@ def goodnight(cfg, parts):
         if failed:
             raise RuntimeError("didn't turn off: " + "; ".join(failed))
     return scene
+
+
+# --- Agents ---------------------------------------------------------------------------------
+# Claude Code Remote Control: `claude remote-control` in claude_dir, as a background user unit,
+# lets the Claude app on the phone start sessions that run on this PC. Claude records the live
+# server's environment in ~/.claude/projects/<dir>/bridge-pointer.json, so its screen output
+# (a status line redrawn several times a second) goes nowhere instead of into the journal.
+# Usage meters come from the records Omarchy's Agents bar plugin keeps.
+CLAUDE_UNIT = "couch-claude-remote"
+CLAUDE_HOME = os.path.join(HOME, ".claude")
+CLAUDE_MODES = ("default", "acceptEdits", "auto", "plan", "dontAsk", "bypassPermissions")
+AGENT_USAGE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"),
+                           "omarchy/agents/usage")
+AGENT_FIRST = ("claude", "codex", "grok")
+
+
+def claude_dir(cfg):
+    return os.path.realpath(os.path.expanduser(cfg.get("claude_dir") or "~/Work"))
+
+
+def unit_pid(unit):
+    ok, out = run(["systemctl", "--user", "show", unit, "-p", "ActiveState", "-p", "MainPID"])
+    props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line) if ok else {}
+    if props.get("ActiveState") not in ("active", "activating"):
+        return 0
+    return int(props.get("MainPID") or 0) or -1  # -1: running, pid not known yet
+
+
+def bridge_pointer(folder):
+    path = os.path.join(CLAUDE_HOME, "projects", re.sub(r"[^A-Za-z0-9]", "-", folder), "bridge-pointer.json")
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def claude_remote(cfg):
+    folder = claude_dir(cfg)
+    pid = unit_pid(CLAUDE_UNIT)
+    out = {"on": bool(pid), "ready": False, "folder": folder.replace(HOME, "~", 1),
+           "mode": cfg.get("claude_mode") or "default"}
+    pointer = bridge_pointer(folder)
+    env = pointer.get("environmentId") or ""
+    if pid and pointer.get("pid") == pid and re.fullmatch(r"env_[A-Za-z0-9]+", env):
+        out["ready"] = True
+        out["link"] = "https://claude.ai/code?environment=" + env
+    return out
+
+
+def claude_remote_set(cfg, on, wait=20):
+    if not on:
+        run(["systemctl", "--user", "stop", CLAUDE_UNIT])
+        return claude_remote(cfg)
+    folder = claude_dir(cfg)
+    mode = cfg.get("claude_mode") or "default"
+    if not os.path.isdir(folder):
+        raise RuntimeError(f"{folder} isn't a folder")
+    if mode not in CLAUDE_MODES:
+        raise RuntimeError(f"claude_mode {mode!r} isn't one Claude knows")
+    if not unit_pid(CLAUDE_UNIT):
+        run(["systemctl", "--user", "reset-failed", CLAUDE_UNIT])
+        ok, out = run(["systemd-run", "--user", "--unit", CLAUDE_UNIT, "--collect",
+                       "--description", "Claude Remote Control (Couch Command)",
+                       "-p", f"WorkingDirectory={folder}", "-p", "StandardOutput=null",
+                       "claude", "remote-control", "--permission-mode", mode])
+        if not ok:
+            raise RuntimeError("couldn't start Claude: " + (out.splitlines() or ["no answer"])[-1][:120])
+    wait_for(lambda: claude_remote(cfg)["ready"] or not unit_pid(CLAUDE_UNIT), wait, 0.5)
+    state = claude_remote(cfg)
+    if not state["on"]:
+        ok, log = run(["journalctl", "--user", "-u", CLAUDE_UNIT, "-n", "3", "-o", "cat", "--no-pager"])
+        raise RuntimeError("Claude stopped right away" + (": " + log.splitlines()[-1][:120] if ok and log.strip() else ""))
+    return state
+
+
+def agent_usage(now=None):
+    """Limits from Omarchy's Agents plugin, for the agents that are signed in and have some."""
+    now = now or time.time()
+    out = []
+    try:
+        names = sorted(n for n in os.listdir(AGENT_USAGE) if n.endswith(".json"))
+    except OSError:
+        return []
+    for name in names:
+        try:
+            with open(os.path.join(AGENT_USAGE, name)) as f:
+                rec = json.loads(f.read(256 * 1024))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(rec, dict) or not rec.get("ready"):
+            continue
+        limits = []
+        for lim in rec.get("limits") or []:
+            if not isinstance(lim, dict) or not isinstance(lim.get("percent"), (int, float)):
+                continue
+            limits.append({"label": str(lim.get("title") or lim.get("label") or "Limit")[:40],
+                           "percent": max(0.0, min(1.0, float(lim["percent"]))),
+                           "resetsAt": str(lim.get("resetsAt") or "")[:40]})
+        if not limits:
+            continue
+        try:
+            updated = datetime.datetime.fromisoformat(rec.get("updatedAt")).timestamp()
+        except (TypeError, ValueError):
+            updated = 0
+        out.append({"id": str(rec.get("id") or name[:-5])[:30], "name": str(rec.get("name") or name[:-5])[:30],
+                    "tier": str(rec.get("tierLabel") or "")[:30], "limits": limits[:6],
+                    "age": int(now - updated) if updated else None, "stale": bool(rec.get("limitsStale"))})
+    out.sort(key=lambda a: (AGENT_FIRST.index(a["id"]) if a["id"] in AGENT_FIRST else len(AGENT_FIRST), a["name"]))
+    # Grok Bot only repeats a pool Grok already shows: leave out an agent with nothing new.
+    shown, kept = set(), []
+    for agent in out:
+        limits = {(l["label"], l["percent"], l["resetsAt"]) for l in agent["limits"]}
+        if limits <= shown:
+            continue
+        shown |= limits
+        kept.append(agent)
+    return kept
 
 
 # --- PC touchpad and keyboard ---------------------------------------------------------------
@@ -2547,6 +2669,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.json({"ok": True, "peak": peak_card()})
         if path == "/api/goodnight":
             return self.json({"ok": True, **goodnight_options()})
+        if path == "/api/agents":
+            with _cfg_lock:
+                cfg = load_config()
+            return self.json({"ok": True, "claude": claude_remote(cfg), "usage": agent_usage()})
         if path == "/api/games":
             fresh = "fresh" in urllib.parse.urlsplit(self.path).query
             games = [{k: g[k] for k in ("id", "name", "source")} | {"art": bool(g["art"])}
@@ -2803,6 +2929,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return {}
         if path.startswith("/api/pc/"):
             return pc_route(path, data)
+        if path == "/api/agents/claude":
+            if not isinstance(data.get("on"), bool):
+                raise ValueError("on is true or false")
+            return {"claude": claude_remote_set(cfg, data["on"])}
         if path == "/api/goodnight":
             parts = {k: data.get(k, False) for k in GOODNIGHT_PARTS}
             if not all(isinstance(v, bool) for v in parts.values()):
