@@ -35,6 +35,7 @@ import mimetypes
 import os
 import re
 import secrets
+import select
 import shutil
 import socket
 import socketserver
@@ -48,6 +49,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -88,6 +90,11 @@ KEYS = {"up", "down", "left", "right", "ok", "back", "home", "settings", "playpa
 TV_SOUND_MODES = ("aiSoundPlus", "standard", "movie", "news", "sports", "music", "game")
 TV_PICTURE_MODES = ("vivid", "normal", "eco", "cinema", "sports", "game", "filmMaker", "expert1", "expert2")
 HTTP_URL = re.compile(r"https?://[\x21-\x7e]{1,500}")
+YOUTUBE_URL = re.compile(r"https?://(?:(?:www|m|music)\.)?(?:youtube\.com|youtu\.be)/\S*", re.I)
+BROWSER_PKG = "com.tcl.browser"
+FULLSCREEN_LABEL = re.compile(r"\bfull\s*screen\b", re.I)
+EXIT_FULLSCREEN_LABEL = re.compile(r"\b(exit|leave|close|unfull)\b", re.I)
+UI_BOUNDS = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
 NOT_GAMES = re.compile(r"^(Proton|Steam Linux Runtime|Steamworks Common|SteamVR)|Redistributable", re.I)
 COOKIE = "cc_token"
 TOKEN_AGE = 365 * 24 * 3600
@@ -1513,7 +1520,9 @@ UI_DEV_SETUP, UI_DEV_CREATE, UI_DEV_DESTROY = 0x405C5503, 0x5501, 0x5502  # stru
 BUS_VIRTUAL = 0x06
 PC_BUTTONS = {"left": 0x110, "right": 0x111, "middle": 0x112}
 PC_KEYS = {"esc": 1, "backspace": 14, "tab": 15, "enter": 28, "space": 57, "home": 102, "up": 103,
-           "left": 105, "right": 106, "end": 107, "down": 108, "delete": 111, "super": 125}
+           "pageup": 104, "left": 105, "right": 106, "end": 107, "down": 108, "pagedown": 109,
+           "delete": 111, "super": 125}
+PC_MODS = {"ctrl": 29, "shift": 42, "alt": 56, "super": 125}
 KEY_SHIFT = 42
 WHEEL_NOTCH = 120  # hi-res wheel units per classic wheel click
 TEXT_MAX = 500
@@ -1561,7 +1570,8 @@ class VirtualInput:
                 fcntl.ioctl(fd, UI_SET_EVBIT, ev)
             for code in (REL_X, REL_Y, REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES):
                 fcntl.ioctl(fd, UI_SET_RELBIT, code)
-            keys = set(PC_BUTTONS.values()) | set(PC_KEYS.values()) | {c for c, _ in KEYMAP.values()} | {KEY_SHIFT}
+            keys = (set(PC_BUTTONS.values()) | set(PC_KEYS.values()) | set(PC_MODS.values())
+                    | {c for c, _ in KEYMAP.values()})
             for code in sorted(keys):
                 fcntl.ioctl(fd, UI_SET_KEYBIT, code)
             fcntl.ioctl(fd, UI_DEV_SETUP, struct.pack("HHHH80sI", BUS_VIRTUAL, 0, 0, 1, b"Couch Command touchpad", 0))
@@ -1648,9 +1658,21 @@ class VirtualInput:
             if self.fd is not None:
                 self._send_locked([[(EV_KEY, code, 0) for code in (*PC_BUTTONS.values(), KEY_SHIFT)]])
 
-    def key(self, name):
-        code = PC_KEYS[name]
-        self._send([[(EV_KEY, code, 1)], [(EV_KEY, code, 0)]])
+    def key(self, name, mods=()):
+        if name in PC_KEYS:
+            code, shift = PC_KEYS[name], False
+        elif isinstance(name, str) and len(name) == 1 and name in KEYMAP:
+            code, shift = KEYMAP[name]
+        else:
+            raise KeyError(name)
+        mod_codes = list(dict.fromkeys(
+            [PC_MODS[m] for m in mods] + ([KEY_SHIFT] if shift else [])
+        ))
+        mod_codes = [c for c in mod_codes if c != code]
+        reports = [[(EV_KEY, mc, 1)] for mc in mod_codes]
+        reports += [[(EV_KEY, code, 1)], [(EV_KEY, code, 0)]]
+        reports += [[(EV_KEY, mc, 0)] for mc in reversed(mod_codes)]
+        self._send(reports)
 
     def text(self, text):
         """Types what the US layout can type; returns how many characters it skipped."""
@@ -1732,6 +1754,351 @@ def pointer_to_tv(on):
         return {"screen": "desk"}
 
 
+# --- PC live screen (grim over Wayland screencopy) ---------------------------------------
+# Streams the selected Hyprland monitor over a single WebSocket (/api/pc/ws) or legacy
+# MJPEG (/api/pc/screen/stream) while a phone is watching, and stops capturing as soon as
+# the last viewer disconnects. Static frames are deduplicated so an idle screen uses almost
+# no bandwidth.
+SCREEN_FPS_ACTIVE = 22.0
+SCREEN_FPS_IDLE = 4.0
+SCREEN_IDLE_AFTER = 1.5
+SCREEN_KEEPALIVE = 1.5
+SCREEN_QUALITY_SD = 62
+SCREEN_QUALITY_HD = 84
+MAX_SCREEN_VIEWERS = 8
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+WS_MAX_MSG = 16384
+WS_PING_INTERVAL = 5.0
+WS_PONG_TIMEOUT = 15.0
+WS_MAX_IN_FLIGHT = 2
+WS_ACK_TIMEOUT = 1.5
+
+
+def _monitor_label(m):
+    if m.get("description", "").startswith(TV_DESC):
+        return "TV"
+    if m.get("name") == STREAM_SCREEN:
+        return "Stream"
+    return str(m.get("name") or "")
+
+
+def _find_monitor(name=None, mons=None):
+    mons = monitors() if mons is None else mons
+    enabled = [m for m in mons if not m.get("disabled") and m.get("name")]
+    if name:
+        return next((m for m in enabled if m.get("name") == name), None)
+    pos = cursor_pos()
+    if pos:
+        for m in enabled:
+            bx, by, bw, bh = _logical_box(m)
+            if bx <= pos[0] < bx + bw and by <= pos[1] < by + bh:
+                return m
+    return next((m for m in enabled if m.get("focused")), enabled[0] if enabled else None)
+
+
+def pc_monitors():
+    enabled = [m for m in monitors() if not m.get("disabled") and m.get("name")]
+    enabled.sort(key=lambda m: (m.get("x", 0), m.get("y", 0), m.get("name", "")))
+    active = _find_monitor(None, enabled)
+    items = []
+    for m in enabled:
+        bx, by, bw, bh = _logical_box(m)
+        items.append({
+            "name": m["name"],
+            "label": _monitor_label(m),
+            "model": str(m.get("model") or ""),
+            "width": int(round(bw)),
+            "height": int(round(bh)),
+            "x": int(round(bx)),
+            "y": int(round(by)),
+            "focused": bool(m.get("focused")),
+            "tv": bool(m.get("description", "").startswith(TV_DESC)),
+            "stream": m.get("name") == STREAM_SCREEN,
+        })
+    return {"monitors": items, "active": active["name"] if active else "",
+            "available": bool(shutil.which("grim"))}
+
+
+def capture_screen(monitor_name, hd=False):
+    """Capture one JPEG frame of a validated Hyprland monitor via grim (including cursor)."""
+    if not shutil.which("grim"):
+        raise RuntimeError("grim is not installed on the PC")
+    quality = str(SCREEN_QUALITY_HD if hd else SCREEN_QUALITY_SD)
+    try:
+        res = subprocess.run(
+            ["grim", "-c", "-o", monitor_name, "-t", "jpeg", "-s", "1.0", "-q", quality, "-"],
+            capture_output=True, timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        raise RuntimeError(f"screen capture failed ({e})") from None
+    if res.returncode != 0 or not res.stdout:
+        err = res.stderr.decode("utf-8", "replace").strip() if res.stderr else ""
+        raise RuntimeError(err or "screen capture failed")
+    return res.stdout
+
+
+def _client_closed(conn):
+    try:
+        ready, _, _ = select.select([conn], [], [], 0)
+        if not ready:
+            return False
+        return conn.recv(1, socket.MSG_PEEK) == b""
+    except OSError:
+        return True
+
+
+class ScreenHub:
+    """Shares one grim capture loop per (monitor, quality) across viewers; idle = 0 CPU."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.channels = {}
+        self.total_viewers = 0
+
+    def _new_channel(self):
+        now = time.monotonic()
+        return {
+            "cond": threading.Condition(),
+            "viewers": 0,
+            "running": False,
+            "frame": b"",
+            "seq": 0,
+            "error": "",
+            "changed_at": now,
+            "poked_at": now,
+        }
+
+    def subscribe(self, monitor_name, hd=False):
+        return self.switch(None, monitor_name, hd=hd)
+
+    def switch(self, old_key, monitor_name, hd=False):
+        """Atomically move one viewer from old_key (or None) to (monitor_name, hd)."""
+        new_key = (monitor_name, bool(hd))
+        old_ch = None
+        start = False
+        with self.lock:
+            if old_key is not None and old_key == new_key:
+                ch = self.channels.get(new_key)
+                if ch is not None:
+                    start = not ch["running"]
+                    if start:
+                        ch["running"] = True
+                        ch["error"] = ""
+                        ch["frame"] = b""
+                    else:
+                        ch["poked_at"] = time.monotonic()
+                else:
+                    # Channel was removed unexpectedly; fall through to re-attach cleanly.
+                    old_key = None
+            else:
+                ch = None
+            if ch is None:
+                if old_key is None and self.total_viewers >= MAX_SCREEN_VIEWERS:
+                    raise RuntimeError("too many screens open at once")
+                if old_key is not None:
+                    old_ch = self.channels.get(old_key)
+                    if old_ch is not None:
+                        old_ch["viewers"] = max(0, old_ch["viewers"] - 1)
+                    self.total_viewers = max(0, self.total_viewers - 1)
+                ch = self.channels.get(new_key)
+                if ch is None:
+                    ch = self._new_channel()
+                    self.channels[new_key] = ch
+                self.total_viewers += 1
+                ch["viewers"] += 1
+                start = not ch["running"]
+                if start:
+                    ch["running"] = True
+                    ch["error"] = ""
+                    ch["frame"] = b""
+                else:
+                    ch["poked_at"] = time.monotonic()
+        if old_ch is not None:
+            with old_ch["cond"]:
+                old_ch["cond"].notify_all()
+        if start:
+            threading.Thread(target=self._run, args=(new_key, ch), daemon=True).start()
+        return new_key, ch
+
+    def unsubscribe(self, key):
+        if key is None:
+            return
+        ch = None
+        with self.lock:
+            self.total_viewers = max(0, self.total_viewers - 1)
+            ch = self.channels.get(key)
+            if ch is not None:
+                ch["viewers"] = max(0, ch["viewers"] - 1)
+        if ch is not None:
+            with ch["cond"]:
+                ch["cond"].notify_all()
+
+    def poke(self):
+        """Wake active capture loops immediately after mouse/keyboard input."""
+        now = time.monotonic()
+        with self.lock:
+            channels = list(self.channels.values())
+        for ch in channels:
+            with ch["cond"]:
+                ch["poked_at"] = now
+                ch["cond"].notify_all()
+
+    def _run(self, key, ch):
+        monitor_name, hd = key
+        fails = 0
+        try:
+            while True:
+                with self.lock:
+                    if ch["viewers"] <= 0:
+                        ch["running"] = False
+                        if self.channels.get(key) is ch:
+                            self.channels.pop(key, None)
+                        return
+                t0 = time.monotonic()
+                try:
+                    frame = capture_screen(monitor_name, hd=hd)
+                    fails = 0
+                    with ch["cond"]:
+                        if frame != ch["frame"]:
+                            ch["frame"] = frame
+                            ch["seq"] += 1
+                            ch["changed_at"] = time.monotonic()
+                            ch["error"] = ""
+                            ch["cond"].notify_all()
+                        elif ch["error"]:
+                            ch["error"] = ""
+                            ch["cond"].notify_all()
+                except RuntimeError as e:
+                    fails += 1
+                    with ch["cond"]:
+                        ch["error"] = str(e)
+                        ch["seq"] += 1
+                        ch["cond"].notify_all()
+                    if fails >= 3:
+                        with self.lock:
+                            ch["running"] = False
+                            if ch["viewers"] <= 0 and self.channels.get(key) is ch:
+                                self.channels.pop(key, None)
+                        return
+                    with ch["cond"]:
+                        ch["cond"].wait(0.4)
+                    continue
+                now = time.monotonic()
+                with ch["cond"]:
+                    active = (now - ch["changed_at"] < SCREEN_IDLE_AFTER
+                              or now - ch["poked_at"] < SCREEN_IDLE_AFTER)
+                    target = 1.0 / (SCREEN_FPS_ACTIVE if active else SCREEN_FPS_IDLE)
+                    wait = max(0.0, target - (now - t0))
+                    if wait > 0:
+                        ch["cond"].wait(wait)
+        finally:
+            with self.lock:
+                ch["running"] = False
+                if ch["viewers"] <= 0 and self.channels.get(key) is ch:
+                    self.channels.pop(key, None)
+            with ch["cond"]:
+                ch["cond"].notify_all()
+
+
+SCREEN_HUB = ScreenHub()
+
+
+# --- Minimal RFC 6455 WebSocket helpers (stdlib only) ------------------------------------
+
+def _ws_recv_exact(conn, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("websocket closed")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _ws_read_frame(conn):
+    b1, b2 = _ws_recv_exact(conn, 2)
+    fin = bool(b1 & 0x80)
+    opcode = b1 & 0x0F
+    if not (b2 & 0x80):
+        raise ValueError("client websocket frame must be masked")
+    length = b2 & 0x7F
+    if length == 126:
+        length = struct.unpack("!H", _ws_recv_exact(conn, 2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", _ws_recv_exact(conn, 8))[0]
+    if length > WS_MAX_MSG:
+        raise ValueError("websocket message too large")
+    mask = _ws_recv_exact(conn, 4)
+    raw = _ws_recv_exact(conn, length) if length else b""
+    if raw:
+        data = bytes(b ^ mask[i & 3] for i, b in enumerate(raw))
+    else:
+        data = b""
+    return fin, opcode, data
+
+
+def _ws_send_frame(conn, lock, opcode, payload=b""):
+    n = len(payload)
+    if n < 126:
+        hdr = bytes([0x80 | opcode, n])
+    elif n < 65536:
+        hdr = struct.pack("!BBH", 0x80 | opcode, 126, n)
+    else:
+        hdr = struct.pack("!BBQ", 0x80 | opcode, 127, n)
+    with lock:
+        conn.sendall(hdr + payload)
+
+
+def _ws_send_json(conn, lock, obj):
+    _ws_send_frame(conn, lock, 0x1, json.dumps(obj, separators=(",", ":")).encode("utf-8"))
+
+
+def _ws_send_binary(conn, lock, data):
+    _ws_send_frame(conn, lock, 0x2, data)
+
+
+def _unit_coord(data, key):
+    value = data.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{key} must be a number")
+    return max(0.0, min(1.0, float(value)))
+
+
+def pc_point(monitor_name, x, y, button=None, action="click"):
+    if not isinstance(monitor_name, str) or not monitor_name:
+        raise ValueError("monitor is required")
+    mon = _find_monitor(monitor_name)
+    if not mon:
+        raise ValueError("monitor not found")
+    bx, by, bw, bh = _logical_box(mon)
+    tx = bx + x * max(bw - 1, 0)
+    ty = by + y * max(bh - 1, 0)
+    move_cursor(tx, ty)
+    if button is not None:
+        if button not in PC_BUTTONS or action not in ("click", "down", "up"):
+            raise ValueError("unknown mouse button")
+        time.sleep(0.015)
+        PC_INPUT.button(button, action)
+    SCREEN_HUB.poke()
+    return {"x": int(round(tx)), "y": int(round(ty)), "monitor": mon["name"]}
+
+
+def pc_focus_monitor(monitor_name):
+    if not isinstance(monitor_name, str) or not monitor_name:
+        raise ValueError("monitor is required")
+    mon = _find_monitor(monitor_name)
+    if not mon:
+        raise ValueError("monitor not found")
+    bx, by, bw, bh = _logical_box(mon)
+    pos = cursor_pos()
+    inside = bool(pos and bx <= pos[0] < bx + bw and by <= pos[1] < by + bh)
+    if not inside:
+        move_cursor(bx + bw / 2, by + bh / 2)
+    SCREEN_HUB.poke()
+    return {"monitor": mon["name"], "label": _monitor_label(mon)}
+
+
 def _clamped(data, key, limit):
     value = data.get(key, 0)
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
@@ -1743,25 +2110,43 @@ def pc_route(path, data):
     if path == "/api/pc/move":
         PC_INPUT.move(_clamped(data, "dx", 4000), _clamped(data, "dy", 4000),
                       _clamped(data, "wheel", 12000), _clamped(data, "hwheel", 12000))
+        SCREEN_HUB.poke()
         return {}
     if path == "/api/pc/button":
         button, action = data.get("button"), data.get("action", "click")
         if button not in PC_BUTTONS or action not in ("click", "down", "up"):
             raise ValueError("unknown mouse button")
         PC_INPUT.button(button, action)
+        SCREEN_HUB.poke()
         return {}
     if path == "/api/pc/key":
-        if data.get("key") not in PC_KEYS:
+        key = data.get("key")
+        mods = data.get("mods") or []
+        if not isinstance(mods, list) or len(mods) > 4 or not all(isinstance(m, str) and m in PC_MODS for m in mods):
+            raise ValueError("unknown modifier")
+        valid_char = bool(mods) and isinstance(key, str) and len(key) == 1 and key in KEYMAP
+        if not (isinstance(key, str) and (key in PC_KEYS or valid_char)):
             raise ValueError("unknown key")
-        PC_INPUT.key(data["key"])
+        PC_INPUT.key(key, mods)
+        SCREEN_HUB.poke()
         return {}
     if path == "/api/pc/text":
         text = data.get("text")
         if not isinstance(text, str) or not 0 < len(text) <= TEXT_MAX:
             raise ValueError(f"text is 1 to {TEXT_MAX} characters")
-        return {"skipped": PC_INPUT.text(text)}
+        skipped = PC_INPUT.text(text)
+        SCREEN_HUB.poke()
+        return {"skipped": skipped}
+    if path == "/api/pc/point":
+        button = data.get("button")
+        action = data.get("action", "click")
+        return pc_point(data.get("monitor"), _unit_coord(data, "x"), _unit_coord(data, "y"), button, action)
+    if path == "/api/pc/focus":
+        return pc_focus_monitor(data.get("monitor"))
     if path == "/api/pc/pointer":
-        return pointer_to_tv(bool(data.get("tv")))
+        res = pointer_to_tv(bool(data.get("tv")))
+        SCREEN_HUB.poke()
+        return res
     return None
 
 
@@ -2392,6 +2777,203 @@ def find_remote():
     adb_shell(streamer_host(), "Streamer", "input", "keyevent", "KEYCODE_PAIRING")
 
 
+_fullscreen_lock = threading.Lock()
+_fullscreen_gen = {}
+
+BROWSER_STATE_CMD = (
+    f"dumpsys activity {BROWSER_PKG} | grep -E "
+    f"'ACTIVITY {re.escape(BROWSER_PKG)}|mResumed=|app:id/flVideoContainer|BrowseHereLoading|type=ime'; "
+    "echo @@AUDIO@@; dumpsys audio | grep 'AudioPlaybackConfiguration piid'; true"
+)
+UI_DUMP_CMD = (
+    "uiautomator dump /data/local/tmp/couch-ui.xml >/dev/null 2>&1 "
+    "&& cat /data/local/tmp/couch-ui.xml; rm -f /data/local/tmp/couch-ui.xml; true"
+)
+
+
+def parse_browser_state(out):
+    """Read BrowseHere's resumed activity, fullscreen container, spinner, IME, and media audio."""
+    state = {"resumed": "", "uid": "", "fullscreen": False, "loading": False, "ime": False, "audio": False}
+    if not out:
+        return state
+    act_out, _, audio_out = out.partition("@@AUDIO@@")
+    blocks = re.split(rf"(?=ACTIVITY\s+{re.escape(BROWSER_PKG)}/)", act_out)
+    for block in blocks:
+        m = re.search(rf"ACTIVITY\s+{re.escape(BROWSER_PKG)}/\S*\.([A-Za-z0-9_$]+)\b[^\n]*\buid=(\d+)", block)
+        if not m or "mResumed=true" not in block:
+            continue
+        state["resumed"] = m.group(1)
+        state["uid"] = m.group(2)
+        state["fullscreen"] = (
+            state["resumed"] == "PlayWebVideoActivity"
+            or bool(re.search(r"\{[0-9a-f]+\s+V\S*\s+[^\n]*app:id/flVideoContainer\b", block))
+        )
+        state["loading"] = bool(re.search(r"BrowseHereLoading\{[0-9a-f]+\s+V\S*", block))
+        state["ime"] = bool(re.search(r"type=ime\b[^\n]*visible=true\b", block))
+        break
+    if state["uid"]:
+        state["audio"] = bool(re.search(
+            rf"u/pid:{re.escape(state['uid'])}/\d+\s+state:started\b[^\n]*usage=USAGE_MEDIA\b", audio_out
+        ))
+    return state
+
+
+def parse_fullscreen_button(xml_text):
+    """Center (x, y) of a visible Fullscreen button in a uiautomator XML dump, else None."""
+    if not xml_text:
+        return None
+    start = xml_text.find("<hierarchy")
+    end = xml_text.rfind("</hierarchy>")
+    if start < 0 or end < start:
+        return None
+    try:
+        root = ET.fromstring(xml_text[start:end + len("</hierarchy>")])
+    except ET.ParseError:
+        return None
+    for node in root.iter("node"):
+        text = node.attrib.get("text", "")
+        desc = node.attrib.get("content-desc", "")
+        if not (FULLSCREEN_LABEL.search(text) or FULLSCREEN_LABEL.search(desc)):
+            continue
+        if EXIT_FULLSCREEN_LABEL.search(text) or EXIT_FULLSCREEN_LABEL.search(desc):
+            continue
+        m = UI_BOUNDS.fullmatch(node.attrib.get("bounds", ""))
+        if not m:
+            continue
+        x1, y1, x2, y2 = map(int, m.groups())
+        if x2 - x1 >= 10 and y2 - y1 >= 10:
+            return ((x1 + x2) // 2, (y1 + y2) // 2)
+    return None
+
+
+def browser_state(host, name):
+    try:
+        return parse_browser_state(adb_shell(host, name, BROWSER_STATE_CMD, timeout=6))
+    except RuntimeError:
+        return None
+
+
+def browser_fullscreen_button(host, name):
+    try:
+        return parse_fullscreen_button(adb_shell(host, name, UI_DUMP_CMD, timeout=5))
+    except RuntimeError:
+        return None
+
+
+def _fullscreen_gen_current(host, gen):
+    with _fullscreen_lock:
+        return _fullscreen_gen.get(host) == gen
+
+
+def _try_fullscreen(host, name, gen, post_wait):
+    """Send KEYCODE_F (standard web video player shortcut) and fall back to tapping any
+    visible Fullscreen button (e.g. BrowseHere's injected fullscreen helper)."""
+    if not _fullscreen_gen_current(host, gen):
+        return True
+    try:
+        adb_shell(host, name, "input", "keyevent", "KEYCODE_F", timeout=5)
+    except RuntimeError:
+        return False
+    if post_wait > 0:
+        time.sleep(post_wait)
+    if not _fullscreen_gen_current(host, gen):
+        return True
+    st = browser_state(host, name)
+    if st and st["fullscreen"]:
+        return True
+    if not st or st["resumed"] != "BrowsePageActivity" or st["ime"]:
+        return False
+    pos = browser_fullscreen_button(host, name)
+    if not pos or not _fullscreen_gen_current(host, gen):
+        return False
+    try:
+        adb_shell(host, name, "input", "tap", str(pos[0]), str(pos[1]), timeout=5)
+    except RuntimeError:
+        return False
+    if post_wait > 0:
+        time.sleep(post_wait)
+    st = browser_state(host, name)
+    return bool(st and st["fullscreen"])
+
+
+def auto_fullscreen_browser(host, name, gen, *, initial_wait=2.0, poll_step=1.0,
+                            max_wait=25.0, post_wait=0.8, page_settle=3.0, old_fs_grace=5.0):
+    """After a non-YouTube link opens in BrowseHere, wait for the page/video to be
+    ready and fullscreen it without toggling an already-fullscreen video back out."""
+    if initial_wait > 0:
+        time.sleep(initial_wait)
+    start = time.monotonic()
+    deadline = start + max_wait
+    seen_browser = False
+    saw_non_fullscreen = False
+    loaded_at = None
+    pre_audio_tried = False
+    audio_tries = 0
+    last_audio_try = 0.0
+
+    while time.monotonic() < deadline:
+        if not _fullscreen_gen_current(host, gen):
+            return False
+        st = browser_state(host, name)
+        if not st:
+            if poll_step > 0:
+                time.sleep(poll_step)
+            continue
+        if st["resumed"] == "PlayWebVideoActivity":
+            return True
+        if st["resumed"] != "BrowsePageActivity":
+            if seen_browser:
+                return False
+            if poll_step > 0:
+                time.sleep(poll_step)
+            continue
+        seen_browser = True
+        if st["fullscreen"]:
+            if saw_non_fullscreen or pre_audio_tried or audio_tries or (time.monotonic() - start) >= old_fs_grace:
+                return True
+            if poll_step > 0:
+                time.sleep(poll_step)
+            continue
+        saw_non_fullscreen = True
+        if st["ime"]:
+            if poll_step > 0:
+                time.sleep(poll_step)
+            continue
+
+        now = time.monotonic()
+        if st["audio"]:
+            if audio_tries < 2 and (audio_tries == 0 or now - last_audio_try >= 3.0):
+                audio_tries += 1
+                last_audio_try = now
+                if _try_fullscreen(host, name, gen, post_wait):
+                    return True
+        elif not st["loading"]:
+            if loaded_at is None:
+                loaded_at = now
+            if not pre_audio_tried and (now - loaded_at) >= page_settle:
+                pre_audio_tried = True
+                if _try_fullscreen(host, name, gen, post_wait):
+                    return True
+        else:
+            loaded_at = None
+
+        if poll_step > 0:
+            time.sleep(poll_step)
+    return False
+
+
+def schedule_browser_fullscreen(host, name, url):
+    """Kick off auto-fullscreen in the background for non-YouTube links opened in BrowseHere."""
+    if not host or not isinstance(url, str):
+        return
+    with _fullscreen_lock:
+        gen = _fullscreen_gen.get(host, 0) + 1
+        _fullscreen_gen[host] = gen
+    if YOUTUBE_URL.fullmatch(url):
+        return
+    threading.Thread(target=auto_fullscreen_browser, args=(host, name, gen), daemon=True).start()
+
+
 _onn_apps_lock = threading.Lock()
 _onn_apps = {"at": 0.0, "apps": []}
 
@@ -2672,6 +3254,7 @@ def bedroom_route(path, data):
         if not isinstance(url, str) or not HTTP_URL.fullmatch(url):
             raise ValueError("only http and https links open on the bedroom TV")
         res = onn_bridge("open", url)
+        schedule_browser_fullscreen(onn_host(), "bedroom onn", url)
         return {"app": str(res.get("app") or "")}
     return None
 
@@ -2855,6 +3438,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 cfg = load_config()
             return self.json({"ok": True, "claude": claude_remote(cfg),
                               "gemini": gemini_remote(cfg), "usage": agent_usage()})
+        if path == "/api/pc/monitors":
+            return self.json({"ok": True, **pc_monitors()})
+        if path == "/api/pc/ws":
+            return self.pc_ws()
+        if path == "/api/pc/screen/frame":
+            return self.screen_frame()
+        if path == "/api/pc/screen/stream":
+            return self.screen_stream()
         if path == "/api/games":
             fresh = "fresh" in urllib.parse.urlsplit(self.path).query
             games = [{k: g[k] for k in ("id", "name", "source")} | {"art": bool(g["art"])}
@@ -3027,6 +3618,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             result = tv("link", url)
             if result != "ok":
                 raise RuntimeError(result or "could not open the link")
+            schedule_browser_fullscreen(streamer_host(), "Streamer", url)
             return {}
         if path == "/api/tv/sleep":
             minutes = data.get("minutes")
@@ -3144,6 +3736,363 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path.startswith("/api/peak/"):
             return peak_route(path, data)
         return None
+
+    def _screen_params(self):
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        raw_mon = (qs.get("monitor") or [""])[0].strip() or None
+        hd = (qs.get("hd") or [""])[0] == "1"
+        return _find_monitor(raw_mon), hd
+
+    def screen_frame(self):
+        mon, hd = self._screen_params()
+        if not mon:
+            return self.error(404, "monitor not found")
+        try:
+            frame = capture_screen(mon["name"], hd=hd)
+        except RuntimeError as e:
+            return self.error(503, str(e))
+        self.send(200, frame, "image/jpeg")
+
+    def pc_ws(self):
+        """Full-duplex WebSocket for PC live screen frames, instant monitor swaps, and input."""
+        origin = self.headers.get("Origin")
+        if origin:
+            host = (self.headers.get("Host") or "").strip().lower()
+            orig_host = urllib.parse.urlsplit(origin).netloc.strip().lower()
+            if not host or orig_host != host:
+                return self.error(403, "cross-origin websocket rejected")
+        upgrade = (self.headers.get("Upgrade") or "").strip().lower()
+        ws_key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
+        if upgrade != "websocket" or not ws_key:
+            return self.error(400, "websocket upgrade required")
+        accept = base64.b64encode(hashlib.sha1((ws_key + WS_GUID).encode("ascii")).digest()).decode("ascii")
+        self.close_connection = True
+        self.wfile.write(
+            b"HTTP/1.1 101 Switching Protocols\r\n"
+            b"Upgrade: websocket\r\n"
+            b"Connection: Upgrade\r\n"
+            + f"Sec-WebSocket-Accept: {accept}\r\n\r\n".encode("ascii")
+        )
+        self.wfile.flush()
+
+        conn = self.connection
+        try:
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+
+        write_lock = threading.Lock()
+        sess_cond = threading.Condition()
+        now = time.monotonic()
+        sess = {
+            "closed": False,
+            "key": None,
+            "ch": None,
+            "gen": 0,
+            "sent_seq": 0,
+            "unacked": [],
+            "sent_at": 0.0,
+            "last_seen": now,
+        }
+
+        def wake_all(old_ch=None):
+            with sess_cond:
+                sess_cond.notify_all()
+            if old_ch is not None:
+                with old_ch["cond"]:
+                    old_ch["cond"].notify_all()
+
+        def handle_msg(msg):
+            if not isinstance(msg, dict):
+                return
+            kind = msg.get("type")
+            if kind == "watch":
+                raw_mon = msg.get("monitor")
+                mon = _find_monitor(raw_mon if isinstance(raw_mon, str) and raw_mon else None)
+                if not mon:
+                    _ws_send_json(conn, write_lock, {"type": "monitors", **pc_monitors()})
+                    _ws_send_json(conn, write_lock, {"type": "error", "error": "monitor not found"})
+                    return
+                hd = bool(msg.get("hd"))
+                raw_gen = msg.get("gen")
+                with sess_cond:
+                    old_key = sess["key"]
+                    old_ch = sess["ch"]
+                    gen = raw_gen if (type(raw_gen) is int and 0 <= raw_gen < (1 << 32)) else ((sess["gen"] + 1) & 0xFFFFFFFF)
+                new_key, new_ch = SCREEN_HUB.switch(old_key, mon["name"], hd=hd)
+                with sess_cond:
+                    sess["key"] = new_key
+                    sess["ch"] = new_ch
+                    sess["gen"] = gen
+                    sess["sent_seq"] = 0
+                    sess["unacked"] = []
+                    sess["sent_at"] = 0.0
+                wake_all(old_ch)
+                if msg.get("focus"):
+                    try:
+                        pc_focus_monitor(mon["name"])
+                    except (ValueError, RuntimeError):
+                        pass
+                _, _, bw, bh = _logical_box(mon)
+                _ws_send_json(conn, write_lock, {
+                    "type": "watching",
+                    "monitor": mon["name"],
+                    "label": _monitor_label(mon),
+                    "hd": hd,
+                    "gen": gen,
+                    "width": int(round(bw)),
+                    "height": int(round(bh)),
+                })
+                return
+            if kind == "pause":
+                with sess_cond:
+                    old_key = sess["key"]
+                    old_ch = sess["ch"]
+                    sess["key"] = None
+                    sess["ch"] = None
+                if old_key is not None:
+                    SCREEN_HUB.unsubscribe(old_key)
+                wake_all(old_ch)
+                return
+            if kind == "ack":
+                seq = msg.get("seq")
+                gen = msg.get("gen")
+                ch_to_wake = None
+                if type(seq) is int and seq >= 0:
+                    with sess_cond:
+                        if gen is None or gen == sess["gen"]:
+                            sess["unacked"] = [s for s in sess["unacked"] if s > seq]
+                            ch_to_wake = sess["ch"]
+                            sess_cond.notify_all()
+                if ch_to_wake is not None:
+                    with ch_to_wake["cond"]:
+                        ch_to_wake["cond"].notify_all()
+                return
+            if kind == "monitors":
+                _ws_send_json(conn, write_lock, {"type": "monitors", **pc_monitors()})
+                return
+            if kind == "ping":
+                _ws_send_json(conn, write_lock, {"type": "pong", "t": msg.get("t", 0)})
+                return
+            if kind in ("move", "button", "point", "key", "text", "focus", "pointer"):
+                res = pc_route(f"/api/pc/{kind}", msg)
+                if kind == "pointer" and isinstance(res, dict):
+                    _ws_send_json(conn, write_lock, {"type": "pointer", **res})
+                elif kind == "text" and isinstance(res, dict) and res.get("skipped"):
+                    _ws_send_json(conn, write_lock, {"type": "text_result", **res})
+                return
+
+        def reader():
+            frag = bytearray()
+            frag_op = 0
+            try:
+                while True:
+                    fin, op, payload = _ws_read_frame(conn)
+                    with sess_cond:
+                        sess["last_seen"] = time.monotonic()
+                    if op == 0x8:  # close
+                        try:
+                            _ws_send_frame(conn, write_lock, 0x8, b"")
+                        except OSError:
+                            pass
+                        break
+                    if op == 0x9:  # ping
+                        _ws_send_frame(conn, write_lock, 0xA, payload[:125])
+                        continue
+                    if op == 0xA:  # pong
+                        continue
+                    if op in (0x1, 0x2):
+                        if fin:
+                            data = payload
+                            msg_op = op
+                        else:
+                            frag = bytearray(payload)
+                            frag_op = op
+                            continue
+                    elif op == 0x0 and frag_op:
+                        if len(frag) + len(payload) > WS_MAX_MSG:
+                            break
+                        frag.extend(payload)
+                        if not fin:
+                            continue
+                        data = bytes(frag)
+                        msg_op = frag_op
+                        frag.clear()
+                        frag_op = 0
+                    else:
+                        break
+                    if msg_op == 0x1:
+                        try:
+                            handle_msg(json.loads(data.decode("utf-8")))
+                        except (ValueError, RuntimeError, KeyError, TypeError) as e:
+                            try:
+                                _ws_send_json(conn, write_lock, {"type": "error", "error": str(e)[:200]})
+                            except OSError:
+                                break
+            except (EOFError, OSError, ValueError):
+                pass
+            finally:
+                with sess_cond:
+                    sess["closed"] = True
+                    ch = sess["ch"]
+                    sess_cond.notify_all()
+                if ch is not None:
+                    with ch["cond"]:
+                        ch["cond"].notify_all()
+
+        try:
+            conn.settimeout(WS_PONG_TIMEOUT + 2.0)
+            _ws_send_json(conn, write_lock, {"type": "monitors", **pc_monitors()})
+            t_read = threading.Thread(target=reader, daemon=True)
+            t_read.start()
+            next_ping = time.monotonic() + WS_PING_INTERVAL
+            while True:
+                now = time.monotonic()
+                with sess_cond:
+                    if sess["closed"]:
+                        break
+                    if now - sess["last_seen"] > WS_PONG_TIMEOUT:
+                        break
+                    ch = sess["ch"]
+                    gen = sess["gen"]
+                    sent_seq = sess["sent_seq"]
+                    in_flight = len(sess["unacked"])
+                    sent_at = sess["sent_at"]
+
+                if now >= next_ping:
+                    _ws_send_frame(conn, write_lock, 0x9, b"cc")
+                    next_ping = now + WS_PING_INTERVAL
+
+                if ch is None:
+                    with sess_cond:
+                        if not sess["closed"] and sess["ch"] is None:
+                            sess_cond.wait(min(0.5, max(0.05, next_ping - time.monotonic())))
+                    continue
+
+                frame = b""
+                cur_seq = 0
+                err_msg = ""
+                can_send = in_flight < WS_MAX_IN_FLIGHT or (now - sent_at) >= WS_ACK_TIMEOUT
+                with ch["cond"]:
+                    if ch["frame"] and ch["seq"] != sent_seq and can_send:
+                        frame = ch["frame"]
+                        cur_seq = ch["seq"]
+                    elif not ch["running"] and ch["error"]:
+                        err_msg = ch["error"]
+                    else:
+                        wait_s = min(0.25, max(0.02, next_ping - time.monotonic()))
+                        if not can_send:
+                            wait_s = min(wait_s, max(0.02, WS_ACK_TIMEOUT - (now - sent_at)))
+                        ch["cond"].wait(wait_s)
+                        continue
+
+                if err_msg:
+                    with sess_cond:
+                        if sess["ch"] is ch:
+                            old_key = sess["key"]
+                            sess["key"] = None
+                            sess["ch"] = None
+                        else:
+                            old_key = None
+                    if old_key is not None:
+                        SCREEN_HUB.unsubscribe(old_key)
+                    _ws_send_json(conn, write_lock, {"type": "error", "error": err_msg, "gen": gen})
+                    continue
+
+                if frame:
+                    with sess_cond:
+                        if sess["closed"] or sess["ch"] is not ch or sess["gen"] != gen:
+                            continue
+                        sess["sent_seq"] = cur_seq
+                        sess["unacked"].append(cur_seq)
+                        if len(sess["unacked"]) > WS_MAX_IN_FLIGHT + 2:
+                            sess["unacked"] = sess["unacked"][-(WS_MAX_IN_FLIGHT + 2):]
+                        sess["sent_at"] = time.monotonic()
+                    _ws_send_binary(conn, write_lock, struct.pack("!II", gen, cur_seq) + frame)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            pass
+        finally:
+            with sess_cond:
+                sess["closed"] = True
+                old_key = sess["key"]
+                sess["key"] = None
+                sess["ch"] = None
+                sess_cond.notify_all()
+            if old_key is not None:
+                SCREEN_HUB.unsubscribe(old_key)
+            PC_INPUT.release()
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def screen_stream(self):
+        mon, hd = self._screen_params()
+        if not mon:
+            return self.error(404, "monitor not found")
+        try:
+            key, ch = SCREEN_HUB.subscribe(mon["name"], hd=hd)
+        except RuntimeError as e:
+            return self.error(429, str(e))
+        try:
+            try:
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            deadline = time.monotonic() + 3.0
+            with ch["cond"]:
+                while not ch["frame"] and not ch["error"]:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        break
+                    ch["cond"].wait(left)
+                first, err, last_seq = ch["frame"], ch["error"], ch["seq"]
+            if not first:
+                return self.error(503, err or "screen capture timed out")
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.send_header("Pragma", "no-cache")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            self.connection.settimeout(10.0)
+            frame = first
+            while True:
+                part = (
+                    b"--frame\r\n"
+                    b"Content-Type: image/jpeg\r\n"
+                    + f"Content-Length: {len(frame)}\r\n\r\n".encode()
+                    + frame
+                    + b"\r\n"
+                )
+                self.wfile.write(part)
+                self.wfile.flush()
+                keepalive_at = time.monotonic() + SCREEN_KEEPALIVE
+                while True:
+                    if _client_closed(self.connection):
+                        return
+                    with ch["cond"]:
+                        if ch["seq"] != last_seq:
+                            frame = ch["frame"]
+                            last_seq = ch["seq"]
+                            err_stop = not ch["running"] and bool(ch["error"])
+                            break
+                        left = keepalive_at - time.monotonic()
+                        if left <= 0:
+                            frame = ch["frame"]
+                            err_stop = not ch["running"] and bool(ch["error"])
+                            break
+                        ch["cond"].wait(min(0.25, left))
+                if err_stop or not frame:
+                    return
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            return
+        finally:
+            SCREEN_HUB.unsubscribe(key)
 
     def static(self, path):
         if path in ("", "/"):

@@ -6,6 +6,7 @@ fake QuickPuff daemon on a temp socket; nothing touches the real TV, display,
 audio or Peak.
 """
 
+import base64
 import glob
 import hashlib
 import http.client
@@ -1871,10 +1872,6 @@ class AppNames(unittest.TestCase):
         self.assertFalse(couchd.HIDDEN_APPS.match("com.netflix.ninja"))
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=1)
-
-
 class FakeDevice(couchd.VirtualInput):
     """VirtualInput writing to a pipe instead of /dev/uinput, decoded back into events."""
 
@@ -1967,6 +1964,221 @@ class PcInput(WebCase):
         # Leaving the tab lets go of every button in case a release got lost.
         released = [(code, value) for kind, code, value in self.dev.events() if kind == 1]
         self.assertEqual(released, [(0x110, 0), (0x111, 0), (0x112, 0), (42, 0)])
+
+    def test_key_with_modifiers(self):
+        cookie = self.login()
+        # Ctrl+c presses Ctrl (29), c (46), releases c, releases Ctrl.
+        self.assertEqual(self.request("POST", "/api/pc/key", {"key": "c", "mods": ["ctrl"]}, cookie)[0], 200)
+        keys = [(code, value) for kind, code, value in self.dev.events() if kind == 1]
+        self.assertEqual(keys, [(29, 1), (46, 1), (46, 0), (29, 0)])
+        # Alt+Tab works with named keys too.
+        self.assertEqual(self.request("POST", "/api/pc/key", {"key": "tab", "mods": ["alt"]}, cookie)[0], 200)
+        keys = [(code, value) for kind, code, value in self.dev.events() if kind == 1]
+        self.assertEqual(keys, [(56, 1), (15, 1), (15, 0), (56, 0)])
+        # Single character without mods or unknown modifier is rejected.
+        for bad in ({"key": "c"}, {"key": "esc", "mods": ["hyper"]}, {"key": "esc", "mods": "ctrl"}):
+            self.assertEqual(self.request("POST", "/api/pc/key", bad, cookie)[0], 400, bad)
+
+    def test_monitors_focus_and_point(self):
+        cookie = self.login()
+        self.screens.extend([
+            {"name": "DP-3", "description": "BenQ", "model": "BenQ EX2710R",
+             "x": 1536, "y": 0, "width": 2560, "height": 1440, "scale": 1.25, "focused": True},
+            {"name": couchd.STREAM_SCREEN, "description": "Headless", "model": "",
+             "x": 3584, "y": 0, "width": 1920, "height": 1080, "scale": 1, "focused": False},
+        ])
+        self.assertEqual(self.request("GET", "/api/pc/monitors")[0], 401)
+        status, body, _ = self.request("GET", "/api/pc/monitors", cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual([m["label"] for m in body["monitors"]], ["DP-2", "DP-3", "Stream"])
+        # Cursor is at (100, 100) inside DP-2, so DP-2 is reported active.
+        self.assertEqual(body["active"], "DP-2")
+        # Focusing DP-3 moves the cursor to its logical center (1536 + 2048/2, 1152/2).
+        status, body, _ = self.request("POST", "/api/pc/focus", {"monitor": "DP-3"}, cookie)
+        self.assertEqual((status, body["monitor"]), (200, "DP-3"))
+        self.assertEqual(self.moves[-1], (2560, 576))
+        # Tapping at (0.5, 0.25) on DP-3 moves there and left-clicks.
+        status, body, _ = self.request(
+            "POST", "/api/pc/point",
+            {"monitor": "DP-3", "x": 0.5, "y": 0.25, "button": "left", "action": "click"}, cookie,
+        )
+        self.assertEqual(status, 200)
+        self.assertAlmostEqual(body["x"], 2560, delta=1)
+        self.assertAlmostEqual(body["y"], 288, delta=1)
+        self.assertEqual([(c, v) for k, c, v in self.dev.events() if k == 1], [(0x110, 1), (0x110, 0)])
+        # Hover-only point moves without clicking.
+        self.assertEqual(self.request("POST", "/api/pc/point", {"monitor": "DP-2", "x": 0.0, "y": 0.0}, cookie)[0], 200)
+        self.assertEqual(self.moves[-1], (0, 0))
+        self.assertEqual(self.dev.events(), [])
+        # Bad monitor / coords / button refused.
+        for bad in ({"monitor": "NOPE", "x": 0.5, "y": 0.5},
+                    {"monitor": "DP-2", "x": "half", "y": 0.5},
+                    {"monitor": "DP-2", "x": True, "y": 0.5},
+                    {"monitor": "DP-2", "x": 0.5, "y": 0.5, "button": "side"}):
+            self.assertEqual(self.request("POST", "/api/pc/point", bad, cookie)[0], 400, bad)
+
+    def test_screen_frame_and_stream(self):
+        cookie = self.login()
+        fake_jpg = b"\xff\xd8\xff\xe0FAKEJPEG\xff\xd9"
+        calls = []
+        saved_cap = couchd.capture_screen
+        couchd.capture_screen = lambda mon, hd=False: (calls.append((mon, hd)), fake_jpg)[1]
+        try:
+            # Single frame requires auth, rejects unknown monitor, serves JPEG for valid monitor.
+            self.assertEqual(self.request("GET", "/api/pc/screen/frame?monitor=DP-2")[0], 401)
+            self.assertEqual(self.request("GET", "/api/pc/screen/frame?monitor=MISSING", cookie=cookie)[0], 404)
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            c.request("GET", "/api/pc/screen/frame?monitor=DP-2&hd=1", headers={"Cookie": cookie})
+            r = c.getresponse()
+            raw = r.read()
+            c.close()
+            self.assertEqual((r.status, r.getheader("Content-Type"), raw), (200, "image/jpeg", fake_jpg))
+            self.assertEqual(calls[-1], ("DP-2", True))
+
+            # MJPEG stream sends boundary + JPEG part, and releases viewer on disconnect.
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            c.request("GET", "/api/pc/screen/stream?monitor=DP-2", headers={"Cookie": cookie})
+            r = c.getresponse()
+            self.assertEqual(r.status, 200)
+            self.assertIn("multipart/x-mixed-replace", r.getheader("Content-Type") or "")
+            chunk = r.read(128)
+            r.close()
+            c.close()
+            self.assertIn(b"--frame\r\nContent-Type: image/jpeg\r\n", chunk)
+            self.assertIn(fake_jpg, chunk)
+            deadline = time.monotonic() + 2.0
+            while couchd.SCREEN_HUB.total_viewers > 0 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(couchd.SCREEN_HUB.total_viewers, 0)
+        finally:
+            couchd.capture_screen = saved_cap
+
+    def _ws_connect(self, cookie=None, origin=None):
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        key = base64.b64encode(b"0123456789abcdef").decode()
+        headers = [
+            "GET /api/pc/ws HTTP/1.1",
+            f"Host: 127.0.0.1:{self.port}",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Key: {key}",
+            "Sec-WebSocket-Version: 13",
+        ]
+        if cookie:
+            headers.append(f"Cookie: {cookie}")
+        if origin is not None:
+            headers.append(f"Origin: {origin}")
+        sock.sendall(("\r\n".join(headers) + "\r\n\r\n").encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        head, rest = buf.split(b"\r\n\r\n", 1) if b"\r\n\r\n" in buf else (buf, b"")
+        return sock, head.decode("latin1"), rest
+
+    def _ws_send(self, sock, obj):
+        payload = json.dumps(obj).encode("utf-8")
+        mask = b"\x12\x34\x56\x78"
+        n = len(payload)
+        if n < 126:
+            hdr = bytes([0x81, 0x80 | n])
+        else:
+            hdr = struct.pack("!BBH", 0x81, 0x80 | 126, n)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        sock.sendall(hdr + mask + masked)
+
+    def _ws_recv(self, sock, buf):
+        def read_n(n):
+            nonlocal buf
+            while len(buf) < n:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    raise EOFError("closed")
+                buf += chunk
+            out, buf = buf[:n], buf[n:]
+            return out
+
+        while True:
+            b1, b2 = read_n(2)
+            op = b1 & 0x0F
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", read_n(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", read_n(8))[0]
+            payload = read_n(length) if length else b""
+            if op == 0x9:  # reply to server ping
+                mask = b"\x01\x02\x03\x04"
+                sock.sendall(bytes([0x8A, 0x80 | len(payload)]) + mask + bytes(b ^ mask[i & 3] for i, b in enumerate(payload)))
+                continue
+            return op, payload, buf
+
+    def test_pc_ws_auth_and_instant_monitor_swaps(self):
+        cookie = self.login()
+        self.screens.extend([
+            {"name": "DP-3", "description": "BenQ", "model": "BenQ EX2710R",
+             "x": 1536, "y": 0, "width": 2560, "height": 1440, "scale": 1.25, "focused": False},
+            {"name": couchd.STREAM_SCREEN, "description": "Headless", "model": "",
+             "x": 3584, "y": 0, "width": 1920, "height": 1080, "scale": 1, "focused": False},
+        ])
+        # Unauthenticated, cross-origin, and non-upgrade requests are rejected.
+        sock, head, _ = self._ws_connect()
+        sock.close()
+        self.assertIn("401", head.splitlines()[0])
+        sock, head, _ = self._ws_connect(cookie=cookie, origin="http://evil.example")
+        sock.close()
+        self.assertIn("403", head.splitlines()[0])
+        self.assertEqual(self.request("GET", "/api/pc/ws", cookie=cookie)[0], 400)
+
+        saved_cap = couchd.capture_screen
+        couchd.capture_screen = lambda mon, hd=False: f"\xff\xd8{mon}:{'hd' if hd else 'sd'}\xff\xd9".encode("latin1")
+        try:
+            sock, head, buf = self._ws_connect(cookie=cookie, origin=f"http://127.0.0.1:{self.port}")
+            try:
+                self.assertIn("101 Switching Protocols", head.splitlines()[0])
+                op, data, buf = self._ws_recv(sock, buf)
+                self.assertEqual(op, 0x1)
+                initial = json.loads(data)
+                self.assertEqual(initial["type"], "monitors")
+                self.assertEqual([m["name"] for m in initial["monitors"]], ["DP-2", "DP-3", couchd.STREAM_SCREEN])
+
+                # Rapidly swap monitors & HD 12 times (> MAX_SCREEN_VIEWERS) on one socket.
+                order = [("DP-2", False), ("DP-3", False), (couchd.STREAM_SCREEN, False), ("DP-3", True)] * 3
+                for gen, (mon, hd) in enumerate(order, start=1):
+                    self._ws_send(sock, {"type": "watch", "monitor": mon, "hd": hd, "focus": True, "gen": gen})
+                    got_frame = None
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        op, data, buf = self._ws_recv(sock, buf)
+                        if op == 0x2:
+                            f_gen, f_seq = struct.unpack_from("!II", data, 0)
+                            if f_gen == gen:
+                                got_frame = data[8:]
+                                self._ws_send(sock, {"type": "ack", "gen": f_gen, "seq": f_seq})
+                                break
+                    self.assertEqual(got_frame, f"\xff\xd8{mon}:{'hd' if hd else 'sd'}\xff\xd9".encode("latin1"))
+                    self.assertEqual(couchd.SCREEN_HUB.total_viewers, 1)
+
+                # Input works over the same WebSocket.
+                self._ws_send(sock, {"type": "key", "key": "esc"})
+                self._ws_send(sock, {"type": "pause"})
+                self._ws_send(sock, {"type": "ping", "t": 42})
+                while True:
+                    op, data, buf = self._ws_recv(sock, buf)
+                    if op == 0x1 and json.loads(data).get("type") == "pong":
+                        break
+                self.assertEqual(couchd.SCREEN_HUB.total_viewers, 0)
+                self.assertTrue(any(k == 1 and c == couchd.PC_KEYS["esc"] for k, c, _ in self.dev.events()))
+            finally:
+                sock.close()
+            deadline = time.monotonic() + 2.0
+            while couchd.SCREEN_HUB.total_viewers > 0 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(couchd.SCREEN_HUB.total_viewers, 0)
+        finally:
+            couchd.capture_screen = saved_cap
 
 
 class Goodnight(WebCase):
@@ -2187,6 +2399,146 @@ class Agents(WebCase):
         self.assertFalse(any(c[:3] == ["agy", "remote-control", "start"] for c in self.calls))
 
 
+class BrowserFullscreen(unittest.TestCase):
+    def setUp(self):
+        self.saved = (couchd.browser_state, couchd.browser_fullscreen_button, couchd.adb_shell,
+                      couchd.auto_fullscreen_browser, couchd.streamer_host)
+        with couchd._fullscreen_lock:
+            couchd._fullscreen_gen.clear()
+
+    def tearDown(self):
+        (couchd.browser_state, couchd.browser_fullscreen_button, couchd.adb_shell,
+         couchd.auto_fullscreen_browser, couchd.streamer_host) = self.saved
+        with couchd._fullscreen_lock:
+            couchd._fullscreen_gen.clear()
+
+    def test_parse_browser_state(self):
+        sample = """
+  ACTIVITY com.tcl.browser/.portal.home.activity.MainPageActivity fc2fc55 pid=19489 userId=0 uid=10118 displayId=0(type=INTERNAL)
+      mResumed=false mStopped=true mFinished=false
+  ACTIVITY com.tcl.browser/.portal.browse.activity.BrowsePageActivity 21ce03d pid=19489 userId=0 uid=10118 displayId=0(type=INTERNAL)
+      mResumed=true mStopped=false mFinished=false
+          InsetsSource id=3 type=ime frame=[0,0][0,0] visibleFrame=[0,1080][1920,1080] visible=false flags=
+                  com.tcl.browser.view.VirtualCursorLayout{42a25a4 V.ED..... ........ 1,1-1919,1079 #7f0b0204 app:id/flVideoContainer}
+                  com.tcl.common.view.BrowseHereLoading{6786ab4 G.ED..... ......I. 0,476-1920,604}
+@@AUDIO@@
+  AudioPlaybackConfiguration piid:4991 deviceId:1188 type:AAudio u/pid:10118/19489 state:started attr:AudioAttributes: usage=USAGE_MEDIA content=CONTENT_TYPE_UNKNOWN
+"""
+        st = couchd.parse_browser_state(sample)
+        self.assertEqual(st, {"resumed": "BrowsePageActivity", "uid": "10118",
+                              "fullscreen": True, "loading": False, "ime": False, "audio": True})
+
+        not_fs = sample.replace("42a25a4 V.ED.....", "42a25a4 G.ED.....").replace("6786ab4 G.ED.....", "6786ab4 V.ED.....")
+        not_fs = not_fs.replace("visible=false", "visible=true").replace("u/pid:10118/19489", "u/pid:99999/1")
+        st2 = couchd.parse_browser_state(not_fs)
+        self.assertEqual(st2, {"resumed": "BrowsePageActivity", "uid": "10118",
+                               "fullscreen": False, "loading": True, "ime": True, "audio": False})
+
+        native = """
+  ACTIVITY com.tcl.browser/.portal.browse.activity.PlayWebVideoActivity a1b2 pid=19489 userId=0 uid=10118 displayId=0
+      mResumed=true mStopped=false mFinished=false
+@@AUDIO@@
+"""
+        self.assertTrue(couchd.parse_browser_state(native)["fullscreen"])
+        self.assertEqual(couchd.parse_browser_state("")["resumed"], "")
+
+    def test_parse_fullscreen_button(self):
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<hierarchy rotation="0">'
+            '<node text="Exit full screen" content-desc="" bounds="[0,0][100,50]" />'
+            '<node text="" content-desc="Full screen" bounds="[1400,600][1460,660]" />'
+            '</hierarchy>'
+            'UI hierchary dumped to: /data/local/tmp/couch-ui.xml'
+        )
+        self.assertEqual(couchd.parse_fullscreen_button(xml), (1430, 630))
+
+        bh_btn = '<hierarchy><node text="Fullscreen" bounds="[850,100][1070,150]" /></hierarchy>'
+        self.assertEqual(couchd.parse_fullscreen_button(bh_btn), (960, 125))
+        self.assertIsNone(couchd.parse_fullscreen_button('<hierarchy><node text="Play" bounds="[0,0][100,100]" /></hierarchy>'))
+        self.assertIsNone(couchd.parse_fullscreen_button("not xml"))
+
+    def test_auto_fullscreen_sends_key_f_when_audio_starts(self):
+        states = iter([
+            {"resumed": "BrowsePageActivity", "uid": "10118", "fullscreen": False, "loading": True, "ime": False, "audio": False},
+            {"resumed": "BrowsePageActivity", "uid": "10118", "fullscreen": False, "loading": False, "ime": False, "audio": True},
+            {"resumed": "BrowsePageActivity", "uid": "10118", "fullscreen": True, "loading": False, "ime": False, "audio": True},
+        ])
+        calls = []
+        couchd.browser_state = lambda h, n: next(states)
+        couchd.adb_shell = lambda h, n, *a, **kw: (calls.append((h, a)), "")[1]
+        with couchd._fullscreen_lock:
+            couchd._fullscreen_gen["10.0.0.36"] = 1
+        ok = couchd.auto_fullscreen_browser("10.0.0.36", "Streamer", 1,
+                                            initial_wait=0, poll_step=0, max_wait=2, post_wait=0)
+        self.assertTrue(ok)
+        self.assertEqual(calls, [("10.0.0.36", ("input", "keyevent", "KEYCODE_F"))])
+
+    def test_auto_fullscreen_falls_back_to_tapping_button(self):
+        states = iter([
+            {"resumed": "BrowsePageActivity", "uid": "10118", "fullscreen": False, "loading": False, "ime": False, "audio": True},
+            {"resumed": "BrowsePageActivity", "uid": "10118", "fullscreen": False, "loading": False, "ime": False, "audio": True},
+            {"resumed": "BrowsePageActivity", "uid": "10118", "fullscreen": True, "loading": False, "ime": False, "audio": True},
+        ])
+        calls = []
+        couchd.browser_state = lambda h, n: next(states)
+        couchd.browser_fullscreen_button = lambda h, n: (960, 125)
+        couchd.adb_shell = lambda h, n, *a, **kw: (calls.append(a), "")[1]
+        with couchd._fullscreen_lock:
+            couchd._fullscreen_gen["10.0.0.36"] = 1
+        ok = couchd.auto_fullscreen_browser("10.0.0.36", "Streamer", 1,
+                                            initial_wait=0, poll_step=0, max_wait=2, post_wait=0)
+        self.assertTrue(ok)
+        self.assertEqual(calls, [("input", "keyevent", "KEYCODE_F"), ("input", "tap", "960", "125")])
+
+    def test_auto_fullscreen_waits_for_previous_fullscreen_to_unload(self):
+        states = iter([
+            {"resumed": "BrowsePageActivity", "uid": "10118", "fullscreen": True, "loading": False, "ime": False, "audio": True},
+            {"resumed": "BrowsePageActivity", "uid": "10118", "fullscreen": False, "loading": False, "ime": False, "audio": True},
+            {"resumed": "BrowsePageActivity", "uid": "10118", "fullscreen": True, "loading": False, "ime": False, "audio": True},
+        ])
+        calls = []
+        couchd.browser_state = lambda h, n: next(states)
+        couchd.adb_shell = lambda h, n, *a, **kw: (calls.append(a), "")[1]
+        with couchd._fullscreen_lock:
+            couchd._fullscreen_gen["10.0.0.36"] = 1
+        ok = couchd.auto_fullscreen_browser("10.0.0.36", "Streamer", 1,
+                                            initial_wait=0, poll_step=0, max_wait=2, post_wait=0, old_fs_grace=5.0)
+        self.assertTrue(ok)
+        self.assertEqual(calls, [("input", "keyevent", "KEYCODE_F")])
+
+    def test_auto_fullscreen_stops_when_user_leaves_browser_or_superseded(self):
+        states = iter([
+            {"resumed": "BrowsePageActivity", "uid": "10118", "fullscreen": False, "loading": True, "ime": False, "audio": False},
+            {"resumed": "", "uid": "", "fullscreen": False, "loading": False, "ime": False, "audio": False},
+        ])
+        calls = []
+        couchd.browser_state = lambda h, n: next(states)
+        couchd.adb_shell = lambda h, n, *a, **kw: (calls.append(a), "")[1]
+        with couchd._fullscreen_lock:
+            couchd._fullscreen_gen["10.0.0.36"] = 1
+        ok = couchd.auto_fullscreen_browser("10.0.0.36", "Streamer", 1,
+                                            initial_wait=0, poll_step=0, max_wait=2, post_wait=0)
+        self.assertFalse(ok)
+        self.assertEqual(calls, [])
+
+    def test_schedule_skips_youtube_and_cancels_previous(self):
+        started = []
+        done = threading.Event()
+        couchd.auto_fullscreen_browser = lambda h, n, g: (started.append((h, n, g)), done.set())
+        couchd.schedule_browser_fullscreen("10.0.0.36", "Streamer", "https://kotoplay.to/watch/peach-girl/7?lang=dub")
+        self.assertTrue(done.wait(2))
+        self.assertEqual(started, [("10.0.0.36", "Streamer", 1)])
+        # A YouTube link cancels the previous generation without starting a watcher.
+        couchd.schedule_browser_fullscreen("10.0.0.36", "Streamer", "https://youtu.be/dQw4w9WgXcQ")
+        self.assertEqual(len(started), 1)
+        self.assertFalse(couchd._fullscreen_gen_current("10.0.0.36", 1))
+
+
 def datetime_ts(iso):
     import datetime
     return datetime.datetime.fromisoformat(iso).timestamp()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

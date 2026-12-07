@@ -59,12 +59,21 @@ XDG_STATE_HOME=~/.local/state/couch-command/bedroom \
 
 ## PC tab
 
-A touchpad and keyboard for the PC, for the moments a game launcher or a login wants a mouse.
+A live screen view, touchpad and keyboard for using the PC from your phone.
 
-- Drag to move; tap to click; tap, then touch again and hold to drag. Two fingers scroll, or tap for
-  a right-click. The Left and Right buttons under the pad press and release like real ones.
-- Esc, Tab, Super, Backspace and Enter, plus a box that types text on the PC
-  (US layout; characters it can't type are skipped and counted).
+- **Live screen:** streams the selected Hyprland monitor over a single WebSocket (`/api/pc/ws`,
+  via `grim -c`, cursor included) onto a `<canvas>` while the PC tab is open, pausing immediately
+  when you leave the tab, lock your phone, or toggle the screen off. Swapping monitors or toggling
+  **HD** happens instantaneously on the same connection without reconnecting. Tap directly on the
+  screen to click, long-press or two-finger tap to right-click, two-finger drag to scroll, pinch
+  to zoom & pan, or rotate to landscape / expand to **fullscreen** (with an auto-hiding floating
+  HUD, Touch / Pad mode switch, and slide-up keyboard dock).
+- **Touchpad:** drag to move; tap to click; tap, then touch again and hold to drag. Two fingers
+  scroll, or tap for a right-click. The Left and Right buttons under the pad press and release like
+  real ones.
+- **Keyboard:** Esc, Tab, Super, Backspace and Enter, plus an expandable row with sticky Ctrl/Alt
+  modifiers, Del and arrow keys, and a box that types text on the PC (US layout; characters it can't
+  type are skipped and counted).
 - While the TV shows the PC (Game Night or the HDMI cable), opening the tab moves the pointer to
   the middle of that screen, and leaving the tab puts it back on the desk where it was.
 - Uses a virtual mouse and keyboard made through `/dev/uinput` ("Couch Command touchpad"), which

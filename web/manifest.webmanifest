@@ -3,7 +3,7 @@
   "short_name": "Couch",
   "start_url": "/",
   "display": "standalone",
-  "orientation": "portrait",
+  "orientation": "any",
   "background_color": "#151E26",
   "theme_color": "#151E26",
   "icons": [

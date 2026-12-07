@@ -234,30 +234,104 @@
         <div class="games" id="games"></div>
       </section>
 
-      <!-- PC: unified trackpad card and minimal keys -->
+      <!-- PC: native-feel live screen viewer, touchpad and keyboard -->
       <section class="tab pc-tab" id="tab-pc" hidden>
-        <p class="pc-where" id="pc-where">Pointer on the desk</p>
-        <div class="trackpad-card">
+        <div class="pc-bar" id="pc-bar">
+          <div class="pc-bar-left">
+            <span class="pc-live-dot" id="pc-live-dot" aria-hidden="true"></span>
+            <div class="pc-monitors" id="pc-monitors" role="group" aria-label="Monitors">
+              <span class="pc-where" id="pc-where">Pointer on the desk</span>
+            </div>
+          </div>
+          <div class="pc-bar-actions">
+            <button class="pc-icon-btn" id="btn-pc-hd" aria-pressed="false" aria-label="HD quality" hidden>HD</button>
+            <button class="pc-icon-btn" id="btn-pc-screen" aria-pressed="true" aria-label="Toggle live screen">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 21h8M12 18v3"/></svg>
+            </button>
+            <button class="pc-icon-btn" id="btn-pc-fs" aria-label="Fullscreen screen" hidden>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="pc-screen-card" id="pc-screen-card">
+          <button class="pc-fs-reveal" id="btn-pc-fs-reveal" type="button" aria-label="Show controls">
+            <span></span>
+          </button>
+
+          <div class="pc-fs-bar" id="pc-fs-bar">
+            <div class="pc-fs-mons" id="pc-fs-monitors"></div>
+            <div class="pc-fs-actions">
+              <button class="pc-fs-chip" id="btn-pc-mode" type="button" aria-label="Input mode">Touch</button>
+              <button class="pc-fs-chip" id="btn-pc-fs-hd" type="button" aria-pressed="false" aria-label="HD quality">HD</button>
+              <button class="pc-fs-chip" id="btn-pc-fs-kb" type="button" aria-pressed="false" aria-label="Keyboard">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg>
+              </button>
+              <button class="pc-fs-chip pc-fs-close" id="btn-pc-fs-close" type="button" aria-label="Exit fullscreen">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="pc-screen-stage" id="pc-screen-stage" aria-label="PC screen">
+            <canvas id="pc-screen-canvas" hidden></canvas>
+            <span class="pc-tap-dot" id="pc-tap-dot" hidden></span>
+            <span class="pc-hold-ring" id="pc-hold-ring" hidden></span>
+            <div class="pc-screen-badge" id="pc-screen-badge" hidden>
+              <span class="pc-spinner" aria-hidden="true"></span>
+              <span id="pc-screen-msg">Connecting…</span>
+            </div>
+          </div>
+
+          <button class="pc-zoom-reset" id="btn-pc-zoom-reset" type="button" hidden>1×</button>
+        </div>
+
+        <div class="pc-quickbar" id="pc-quickbar">
+          <button class="pc-qb-kb" id="btn-pc-kb" type="button" aria-pressed="false" aria-label="Keyboard">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg>
+            <span>Keys</span>
+          </button>
+          <div class="pc-qb-keys">
+            <button type="button" data-pckey="esc">Esc</button>
+            <button type="button" data-pckey="super">Super</button>
+            <button type="button" data-pckey="tab">Tab</button>
+            <button type="button" data-pckey="backspace" aria-label="Backspace">⌫</button>
+            <button type="button" data-pckey="enter" aria-label="Enter">↵</button>
+          </div>
+        </div>
+
+        <div class="trackpad-card" id="trackpad-card">
           <div class="touchpad" id="touchpad" aria-label="Touchpad">
             <span class="tp-hint">Drag · tap to click · double-tap &amp; hold to drag<br>Two fingers scroll or right-click</span>
           </div>
           <div class="tp-buttons">
-            <button data-pcbtn="left">Left click</button>
-            <button data-pcbtn="right">Right click</button>
+            <button type="button" data-pcbtn="left">Left</button>
+            <button type="button" data-pcbtn="right">Right</button>
           </div>
         </div>
-        <div class="tp-keys" id="tp-keys">
-          <button data-pckey="esc">Esc</button>
-          <button data-pckey="tab">Tab</button>
-          <button data-pckey="super">Super</button>
-          <button data-pckey="backspace" aria-label="Backspace">⌫</button>
-          <button data-pckey="enter">Enter</button>
+
+        <div class="pc-kb-dock" id="pc-kb-dock" hidden>
+          <div class="tp-keys-extra" id="tp-keys-extra">
+            <button type="button" class="pc-mod" data-pcmod="ctrl" aria-pressed="false">Ctrl</button>
+            <button type="button" class="pc-mod" data-pcmod="alt" aria-pressed="false">Alt</button>
+            <button type="button" data-pckey="esc">Esc</button>
+            <button type="button" data-pckey="tab">Tab</button>
+            <button type="button" data-pckey="super">Super</button>
+            <button type="button" data-pckey="delete">Del</button>
+            <button type="button" data-pckey="left" aria-label="Left">←</button>
+            <button type="button" data-pckey="up" aria-label="Up">↑</button>
+            <button type="button" data-pckey="down" aria-label="Down">↓</button>
+            <button type="button" data-pckey="right" aria-label="Right">→</button>
+          </div>
+          <form class="type" id="pc-type-form" autocomplete="off">
+            <input id="pc-type-text" type="text" placeholder="Type on the PC…" maxlength="500" enterkeyhint="send"
+                   autocapitalize="off" autocorrect="off" spellcheck="false">
+            <button type="submit">Send</button>
+            <button type="button" class="pc-kb-done" id="btn-pc-kb-done" aria-label="Close keyboard">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+            </button>
+          </form>
         </div>
-        <form class="type" id="pc-type-form" autocomplete="off">
-          <input id="pc-type-text" type="text" placeholder="Type on the PC…" maxlength="500" enterkeyhint="send"
-                 autocapitalize="off" autocorrect="off" spellcheck="false">
-          <button type="submit">Send</button>
-        </form>
       </section>
 
       <!-- Agents: Claude & Gemini Remote Control on the PC, and usage from the Agents bar plugin -->
