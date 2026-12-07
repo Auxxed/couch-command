@@ -2173,10 +2173,13 @@ class PcInput(WebCase):
                 self.assertTrue(any(k == 1 and c == couchd.PC_KEYS["esc"] for k, c, _ in self.dev.events()))
             finally:
                 sock.close()
-            deadline = time.monotonic() + 2.0
-            while couchd.SCREEN_HUB.total_viewers > 0 and time.monotonic() < deadline:
-                time.sleep(0.05)
-            self.assertEqual(couchd.SCREEN_HUB.total_viewers, 0)
+            # Wait for the WS handler's finally block (which releases held keys/buttons)
+            # before tearDown swaps PC_INPUT out from under it.
+            self.assertTrue(couchd.wait_for(
+                lambda: couchd.SCREEN_HUB.total_viewers == 0
+                and any(k == 1 and c == couchd.KEY_SHIFT and v == 0 for k, c, v in self.dev.events()),
+                2.0, 0.02,
+            ))
         finally:
             couchd.capture_screen = saved_cap
 

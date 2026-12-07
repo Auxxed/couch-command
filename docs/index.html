@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Couch Command — Phone Remote for Your Linux PC &amp; Living Room</title>
+<meta name="description" content="Zero-dependency local web app turning your phone into a remote for your Linux PC, games library, touchpad, keyboard, Sunshine/Moonlight streaming, and living-room TV.">
+<style>
+  :root {
+    --bg: #0c0e13;
+    --surface: #141822;
+    --surface-2: #1b2130;
+    --border: rgba(255,255,255,.09);
+    --text: #eef1f7;
+    --muted: #98a2b8;
+    --accent: #68b5ff;
+    --accent-2: #a78bfa;
+    --green: #4ade80;
+    --amber: #fbbf24;
+    --radius: 16px;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    background: radial-gradient(1200px 600px at 75% -10%, rgba(104,181,255,.16), transparent 60%),
+                radial-gradient(900px 500px at 15% 10%, rgba(167,139,250,.12), transparent 60%),
+                var(--bg);
+    color: var(--text);
+    line-height: 1.6;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 22px 0; border-bottom: 1px solid var(--border);
+  }
+  .brand { font-weight: 700; font-size: 1.05rem; letter-spacing: -0.02em; display: flex; align-items: center; gap: 10px; color: var(--text); }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--green); box-shadow: 0 0 12px var(--green); }
+  nav { display: flex; gap: 22px; align-items: center; font-size: 0.94rem; }
+  nav a { color: var(--muted); }
+  nav a:hover { color: var(--text); text-decoration: none; }
+  .btn {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 11px 18px; border-radius: 10px; font-weight: 600; font-size: 0.94rem;
+    border: 1px solid var(--border); background: var(--surface); color: var(--text);
+    cursor: pointer; transition: transform .15s, border-color .15s, background .15s;
+  }
+  .btn:hover { transform: translateY(-1px); border-color: rgba(104,181,255,.5); text-decoration: none; }
+  .btn.primary { background: linear-gradient(135deg, #4f9cff, #7c66ff); border-color: transparent; color: #fff; }
+  .hero {
+    display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 48px; align-items: center;
+    padding: 72px 0 56px;
+  }
+  .pill {
+    display: inline-flex; align-items: center; gap: 8px; padding: 5px 12px; border-radius: 999px;
+    background: rgba(104,181,255,.12); border: 1px solid rgba(104,181,255,.28);
+    color: var(--accent); font-size: 0.82rem; font-weight: 600; margin-bottom: 18px;
+  }
+  h1 { font-size: clamp(2.2rem, 4.2vw, 3.35rem); line-height: 1.08; letter-spacing: -0.03em; margin: 0 0 18px; }
+  .lead { font-size: 1.12rem; color: var(--muted); margin: 0 0 28px; max-width: 56ch; }
+  .actions { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 26px; }
+  .meta { display: flex; flex-wrap: wrap; gap: 18px; color: var(--muted); font-size: 0.86rem; }
+  .phone-frame {
+    margin: 0 auto; width: 310px; background: #0f131c; border-radius: 34px; padding: 14px;
+    border: 1px solid rgba(255,255,255,.14);
+    box-shadow: 0 28px 70px rgba(0,0,0,.6), 0 0 0 1px rgba(255,255,255,.04) inset;
+  }
+  .phone-screen {
+    background: linear-gradient(180deg, #151b28, #10141e); border-radius: 24px; padding: 18px 16px;
+  }
+  .phone-top { display: flex; justify-content: space-between; align-items: center; font-size: 0.78rem; color: var(--muted); margin-bottom: 14px; }
+  .room-pills { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; background: #0b0e15; padding: 4px; border-radius: 12px; margin-bottom: 14px; }
+  .room-pill { text-align: center; padding: 6px 0; border-radius: 9px; font-size: 0.78rem; font-weight: 600; color: var(--muted); }
+  .room-pill.active { background: var(--surface-2); color: var(--text); }
+  .card-mini { background: rgba(255,255,255,.04); border: 1px solid var(--border); border-radius: 14px; padding: 12px; margin-bottom: 10px; }
+  .card-mini .k { font-size: 0.7rem; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+  .card-mini .v { font-size: 0.92rem; font-weight: 600; margin-top: 2px; }
+  .dpad {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 12px 0;
+  }
+  .key {
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px;
+    height: 42px; display: flex; align-items: center; justify-content: center; font-size: 0.82rem; font-weight: 600;
+  }
+  .key.ok { background: rgba(104,181,255,.22); border-color: rgba(104,181,255,.5); color: #fff; }
+  .tabs-bar { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 12px; font-size: 0.72rem; text-align: center; color: var(--muted); }
+  .tabs-bar span { padding: 7px 4px; border-radius: 10px; background: rgba(255,255,255,.03); }
+  .tabs-bar span.on { background: rgba(104,181,255,.18); color: var(--accent); font-weight: 600; }
+
+  section { padding: 48px 0; }
+  h2 { font-size: 1.75rem; letter-spacing: -0.02em; margin: 0 0 12px; }
+  .sub { color: var(--muted); margin: 0 0 28px; max-width: 64ch; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 18px; }
+  .card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 22px;
+  }
+  .card h3 { margin: 0 0 8px; font-size: 1.06rem; }
+  .card p { margin: 0; color: var(--muted); font-size: 0.94rem; }
+  .tag { display: inline-block; font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--accent); margin-bottom: 8px; }
+  pre {
+    background: #090b10; border: 1px solid var(--border); border-radius: 12px;
+    padding: 16px 18px; overflow-x: auto; font-size: 0.88rem; position: relative;
+  }
+  code { font-family: "JetBrains Mono", "Fira Code", ui-monospace, monospace; }
+  .copy-btn {
+    position: absolute; top: 10px; right: 10px; font-size: 0.76rem; padding: 5px 10px;
+    background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; cursor: pointer;
+  }
+  .copy-btn:hover { border-color: var(--accent); }
+  .sec-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+  .sec-item { background: rgba(74,222,128,.05); border: 1px solid rgba(74,222,128,.18); border-radius: 12px; padding: 16px; font-size: 0.92rem; }
+  .sec-item strong { display: block; color: var(--green); margin-bottom: 4px; }
+  footer { border-top: 1px solid var(--border); padding: 32px 0 48px; color: var(--muted); font-size: 0.88rem; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+  @media (max-width: 860px) {
+    .hero { grid-template-columns: 1fr; padding-top: 40px; }
+    nav { gap: 14px; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <a class="brand" href="#"><span class="dot"></span>Couch Command</a>
+    <nav>
+      <a href="#use-cases">Use Cases</a>
+      <a href="#install">Quick Start</a>
+      <a href="#security">Security</a>
+      <a class="btn" href="https://github.com/Auxxed/couch-command">GitHub</a>
+    </nav>
+  </header>
+
+  <section class="hero">
+    <div>
+      <div class="pill">Zero Dependencies · Python Stdlib · Any Linux Desktop</div>
+      <h1>Your phone as a universal living-room &amp; PC remote.</h1>
+      <p class="lead">
+        Launch Steam, Lutris, and emulated games from the couch, drive your PC with a multi-touch trackpad and keyboard over <code>/dev/uinput</code>, hand off Sunshine/Moonlight streams between rooms, and trigger one-tap Goodnight routines — all from a fast local PWA with no cloud account.
+      </p>
+      <div class="actions">
+        <a class="btn primary" href="#install">Install in 60 seconds</a>
+        <a class="btn" href="https://github.com/Auxxed/couch-command">View Source on GitHub</a>
+      </div>
+      <div class="meta">
+        <span>Works on Arch, Ubuntu, Fedora, SteamOS, Bazzite</span>
+        <span>·</span>
+        <span>LAN-only + 4-digit PIN auth</span>
+        <span>·</span>
+        <span>Optional Omarchy, TV, Lights &amp; QuickPuff hooks</span>
+      </div>
+    </div>
+
+    <div class="phone-frame" aria-hidden="true">
+      <div class="phone-screen">
+        <div class="phone-top"><span>Couch Command</span><span>● LAN :8787</span></div>
+        <div class="room-pills">
+          <div class="room-pill active">Living Room</div>
+          <div class="room-pill">Bedroom</div>
+        </div>
+        <div class="card-mini">
+          <div class="k">Game Night · Ready</div>
+          <div class="v">Launch Steam · Cyberpunk 2077</div>
+        </div>
+        <div class="dpad">
+          <div class="key">Vol −</div><div class="key">▲</div><div class="key">Vol +</div>
+          <div class="key">◀</div><div class="key ok">OK</div><div class="key">▶</div>
+          <div class="key">Back</div><div class="key">▼</div><div class="key">Home</div>
+        </div>
+        <div class="card-mini">
+          <div class="k">Goodnight Sheet</div>
+          <div class="v">TV off · Lights off · Sleep PC</div>
+        </div>
+        <div class="tabs-bar">
+          <span class="on">Remote</span><span>Games</span><span>PC Pad</span><span>Agents</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="use-cases">
+    <h2>Real-World Use Cases</h2>
+    <p class="sub">Install only the pieces you actually own. Optional integrations appear automatically when present and stay cleanly hidden when they aren't.</p>
+    <div class="grid">
+      <div class="card">
+        <div class="tag">Any Linux PC / HTPC</div>
+        <h3>Wireless Touchpad &amp; Keyboard</h3>
+        <p>Stuck on a game launcher, UAC-style prompt, or browser login from the sofa? Switch to the PC tab for drag-to-move, tap-to-click, two-finger scroll, right-click, and text entry via a kernel <code>/dev/uinput</code> device.</p>
+      </div>
+      <div class="card">
+        <div class="tag">Steam · Lutris · Emulators</div>
+        <h3>Couch Game Launcher</h3>
+        <p>Browse your Steam games, non-Steam shortcuts, Lutris titles, and emulated ROMs sorted by most recently played. Launch on the desk, living-room TV, or a Sunshine/Moonlight stream with one tap.</p>
+      </div>
+      <div class="card">
+        <div class="tag">Multi-Room</div>
+        <h3>Living Room &amp; Bedroom Remote</h3>
+        <p>Control LG webOS TVs, Google TV / onn 4K boxes, and Roku TVs. Share any YouTube link straight from your phone's Share sheet to open it on the TV.</p>
+      </div>
+      <div class="card">
+        <div class="tag">One-Tap Routine</div>
+        <h3>Goodnight Sheet</h3>
+        <p>End active game streams, switch audio back to the desk, power off living-room and bedroom TVs, stop QuickPuff heating, turn off desk RGB lights, and optionally suspend the PC.</p>
+      </div>
+      <div class="card">
+        <div class="tag">AI Workflows</div>
+        <h3>Remote Coding Agents</h3>
+        <p>Start or stop Claude Code Remote Control and Gemini / Antigravity Remote Control from your phone and keep an eye on remaining session quotas while away from the desk.</p>
+      </div>
+      <div class="card">
+        <div class="tag">Zero Maintenance</div>
+        <h3>Self-Testing Auto-Updater</h3>
+        <p>Optional <code>couch-update</code> systemd timer pulls new commits, runs the full test suite in a sandboxed copy first, waits until no game/TV scene is active, and rolls back automatically on failure.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="install">
+    <h2>Quick Start on Any Linux Machine</h2>
+    <p class="sub">Requires only Python 3.10+ (standard library only — zero pip packages). Add to your phone's Home Screen for a full-screen remote app.</p>
+    <pre><button class="copy-btn" onclick="copyCode(this)">Copy</button><code>git clone https://github.com/Auxxed/couch-command.git
+cd couch-command
+./install.sh</code></pre>
+    <p class="sub" style="margin-top:16px">Or run manually without installing a systemd service:</p>
+    <pre><button class="copy-btn" onclick="copyCode(this)">Copy</button><code>python3 -I couchd.py serve --port 8787
+python3 -I couchd.py pin        # show your 4-digit sign-in PIN
+python3 -I couchd.py doctor     # check /dev/uinput, Steam, &amp; optional integrations</code></pre>
+  </section>
+
+  <section id="security">
+    <h2>Security by Default</h2>
+    <p class="sub">Built to sit safely on a home LAN without ever exposing a shell or public endpoint.</p>
+    <div class="sec-grid">
+      <div class="sec-item"><strong>Private LAN Only</strong>Rejects non-RFC1918 / non-loopback clients automatically.</div>
+      <div class="sec-item"><strong>PIN + Lockout</strong>4-digit PIN with rate limiting (5 tries/phone, 20 global / 10 min) and SHA-256 hashed cookies.</div>
+      <div class="sec-item"><strong>CSRF Protected</strong>Every POST requires <code>X-Couch: 1</code> and maps to a fixed allowlisted action — zero shell interpolation.</div>
+      <div class="sec-item"><strong>Safety Boundaries</strong>QuickPuff integration verifies <code>SO_PEERCRED</code> and never exposes a remote heat-start route.</div>
+    </div>
+  </section>
+
+  <footer>
+    <span>Couch Command — Local-first Linux &amp; living-room remote</span>
+    <span><a href="https://github.com/Auxxed/couch-command">github.com/Auxxed/couch-command</a></span>
+  </footer>
+</div>
+<script>
+function copyCode(btn) {
+  const txt = btn.nextElementSibling.textContent;
+  navigator.clipboard.writeText(txt).then(() => {
+    btn.textContent = 'Copied!';
+    setTimeout(() => btn.textContent = 'Copy', 1500);
+  });
+}
+</script>
+</body>
+</html>
