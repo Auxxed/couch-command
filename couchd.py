@@ -24,6 +24,7 @@ import copy
 import datetime
 import errno
 import fcntl
+import functools
 import hashlib
 import hmac
 import http.client
@@ -89,6 +90,7 @@ TV_PICTURE_MODES = ("vivid", "normal", "eco", "cinema", "sports", "game", "filmM
 HTTP_URL = re.compile(r"https?://[\x21-\x7e]{1,500}")
 NOT_GAMES = re.compile(r"^(Proton|Steam Linux Runtime|Steamworks Common|SteamVR)|Redistributable", re.I)
 COOKIE = "cc_token"
+_COOKIE_RE = re.compile(rf"(?:^|;\s*){COOKIE}=([0-9a-f]{{64}})")
 TOKEN_AGE = 365 * 24 * 3600
 
 
@@ -98,13 +100,24 @@ _cfg_lock = threading.Lock()
 _cfg_cache = {"key": None, "cfg": None}
 
 
+def _clone_cfg(cfg):
+    out = dict(cfg)
+    tokens = out.get("tokens")
+    if isinstance(tokens, dict):
+        out["tokens"] = {k: (dict(v) if isinstance(v, dict) else v) for k, v in tokens.items()}
+    extra = out.get("extra_pins")
+    if isinstance(extra, list):
+        out["extra_pins"] = list(extra)
+    return out
+
+
 def load_config():
     stat_key = None
     try:
         st = os.stat(CONFIG)
         stat_key = (CONFIG, st.st_ino, st.st_mtime_ns, st.st_size)
         if _cfg_cache["key"] == stat_key and _cfg_cache["cfg"] is not None:
-            return copy.deepcopy(_cfg_cache["cfg"])
+            return _clone_cfg(_cfg_cache["cfg"])
         with open(CONFIG) as f:
             cfg = json.load(f)
     except (OSError, ValueError):
@@ -127,7 +140,7 @@ def load_config():
         save_config(cfg)
     elif stat_key is not None:
         _cfg_cache["key"] = stat_key
-        _cfg_cache["cfg"] = copy.deepcopy(cfg)
+        _cfg_cache["cfg"] = _clone_cfg(cfg)
     return cfg
 
 
@@ -148,7 +161,7 @@ def save_config(cfg):
     try:
         st = os.stat(CONFIG)
         _cfg_cache["key"] = (CONFIG, st.st_ino, st.st_mtime_ns, st.st_size)
-        _cfg_cache["cfg"] = copy.deepcopy(cfg)
+        _cfg_cache["cfg"] = _clone_cfg(cfg)
     except OSError:
         _cfg_cache["key"] = None
         _cfg_cache["cfg"] = None
@@ -385,50 +398,68 @@ def focus_tv():
 
 # --- games -----------------------------------------------------------------------------
 
+_VDF_KV_RE = re.compile(r'^\s*"([^"]+)"\s+"([^"]*)"', re.M)
+_VDF_U32 = struct.Struct("<I")
+_VDF_U64 = struct.Struct("<Q")
+_ACF_RE = re.compile(r"appmanifest_\d+\.acf")
+_STEAM_ART_ORDER = ("library_600x900.jpg", "library_capsule.jpg", "library_header.jpg", "header.jpg")
+_STEAM_ART_WANT = frozenset(_STEAM_ART_ORDER)
+
+
 def read_vdf_text(path):
     """Flat key/value pairs from a text VDF (enough for appmanifest files)."""
     try:
         with open(path, errors="replace") as f:
-            return dict(re.findall(r'^\s*"([^"]+)"\s+"([^"]*)"', f.read(), re.M))
+            return dict(_VDF_KV_RE.findall(f.read()))
     except OSError:
         return {}
 
 
-def read_vdf_binary(data):
+def read_vdf_binary(data, max_depth=32):
     """Parse Steam's binary VDF (shortcuts.vdf) into nested dicts."""
     pos = 0
+    end_len = len(data)
+    u32_unpack = _VDF_U32.unpack_from
+    u64_unpack = _VDF_U64.unpack_from
 
-    def cstr():
+    def node(depth):
         nonlocal pos
-        end = data.index(b"\x00", pos)
-        s = data[pos:end].decode("utf-8", "replace")
-        pos = end + 1
-        return s
-
-    def node():
-        nonlocal pos
+        if depth > max_depth:
+            raise ValueError("VDF nested too deep")
         out = {}
-        while pos < len(data):
+        while pos < end_len:
             kind = data[pos]
             pos += 1
             if kind == 0x08:
                 return out
-            key = cstr()
+            nul = data.find(b"\x00", pos)
+            if nul < 0:
+                raise ValueError("unterminated VDF key")
+            key = data[pos:nul].decode("utf-8", "replace")
+            pos = nul + 1
             if kind == 0x00:
-                out[key] = node()
+                out[key] = node(depth + 1)
             elif kind == 0x01:
-                out[key] = cstr()
+                nul = data.find(b"\x00", pos)
+                if nul < 0:
+                    raise ValueError("unterminated VDF string")
+                out[key] = data[pos:nul].decode("utf-8", "replace")
+                pos = nul + 1
             elif kind == 0x02:
-                out[key] = struct.unpack_from("<I", data, pos)[0]
+                if pos + 4 > end_len:
+                    raise ValueError("truncated VDF uint32")
+                out[key] = u32_unpack(data, pos)[0]
                 pos += 4
             elif kind == 0x07:
-                out[key] = struct.unpack_from("<Q", data, pos)[0]
+                if pos + 8 > end_len:
+                    raise ValueError("truncated VDF uint64")
+                out[key] = u64_unpack(data, pos)[0]
                 pos += 8
             else:
                 raise ValueError(f"unknown VDF type {kind:#x}")
         return out
 
-    return node()
+    return node(0)
 
 
 def steam_libraries():
@@ -454,10 +485,23 @@ def steam_art(appid):
     folder = os.path.join(base, str(appid))
     found = {}
     # Newer Steam nests each image in a hash-named folder: <appid>/<hash>/library_capsule.jpg
-    for root, _, files in os.walk(folder):
-        for name in files:
-            found.setdefault(name, os.path.join(root, name))
-    for name in ("library_600x900.jpg", "library_capsule.jpg", "library_header.jpg", "header.jpg"):
+    stack = [folder]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    name = entry.name
+                    if name in _STEAM_ART_WANT:
+                        if name == "library_600x900.jpg" and entry.is_file():
+                            return entry.path
+                        if name not in found and entry.is_file():
+                            found[name] = entry.path
+                    elif entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+        except OSError:
+            continue
+    for name in _STEAM_ART_ORDER:
         if name in found:
             return found[name]
     legacy = os.path.join(base, f"{appid}_library_600x900.jpg")
@@ -475,19 +519,28 @@ def grid_art(grid, appid):
     return ""
 
 
+def _safe_int(val, default=0):
+    if isinstance(val, bool):
+        return default
+    try:
+        return int(val or 0)
+    except (TypeError, ValueError):
+        return default
+
+
 def steam_games():
     games = []
     for lib in steam_libraries():
         apps = os.path.join(lib, "steamapps")
         for name in os.listdir(apps):
-            if not re.fullmatch(r"appmanifest_\d+\.acf", name):
+            if not _ACF_RE.fullmatch(name):
                 continue
             m = read_vdf_text(os.path.join(apps, name))
             appid, title = m.get("appid", ""), m.get("name", "")
             if not appid.isdigit() or not title or NOT_GAMES.search(title):
                 continue
             games.append({"id": f"steam:{appid}", "name": title, "source": "Steam",
-                          "played": int(m.get("LastPlayed", "0") or 0), "art": steam_art(appid),
+                          "played": _safe_int(m.get("LastPlayed")), "art": steam_art(appid),
                           "launch": ["steam", f"steam://rungameid/{appid}"]})
     for path in sorted(_glob(os.path.join(STEAM, "userdata"), "config/shortcuts.vdf")):
         try:
@@ -500,11 +553,11 @@ def steam_games():
                 continue
             title = entry.get("AppName") or entry.get("appname") or ""
             appid = entry.get("appid")
-            if not title or not isinstance(appid, int):
+            if not title or isinstance(appid, bool) or not isinstance(appid, int):
                 continue
             gameid = (appid << 32) | 0x02000000
             games.append({"id": f"steam:{gameid}", "name": title, "source": "Steam shortcut",
-                          "played": int(entry.get("LastPlayTime") or 0),
+                          "played": _safe_int(entry.get("LastPlayTime")),
                           "art": grid_art(os.path.join(os.path.dirname(path), "grid"), appid),
                           "launch": ["steam", f"steam://rungameid/{gameid}"]})
     return games
@@ -523,11 +576,15 @@ def lutris_games():
     if not os.path.isfile(db):
         return []
     try:
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
-        rows = con.execute("select id, name, slug, lastplayed from games where installed = 1").fetchall()
-        con.close()
+        con = sqlite3.connect(f"file:{urllib.parse.quote(db)}?mode=ro", uri=True, timeout=2)
     except sqlite3.Error:
         return []
+    try:
+        rows = con.execute("select id, name, slug, lastplayed from games where installed = 1").fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        con.close()
     out = []
     for gid, name, slug, played in rows:
         art = ""
@@ -1415,8 +1472,11 @@ def agent_usage(now=None):
         rec = _read_json_file(os.path.join(AGENT_USAGE, name), limit=256 * 1024)
         if not rec or not rec.get("ready"):
             continue
+        raw_limits = rec.get("limits")
+        if not isinstance(raw_limits, list):
+            continue
         limits = []
-        for lim in rec.get("limits") or []:
+        for lim in raw_limits:
             pct = lim.get("percent") if isinstance(lim, dict) else None
             if isinstance(pct, bool) or not isinstance(pct, (int, float)) or not math.isfinite(pct):
                 continue
@@ -1844,8 +1904,11 @@ def _light_id(value):
     return value if isinstance(value, str) and PEAK_LIGHT_ID.fullmatch(value) else None
 
 
+_STYLE_RE = re.compile(r"[a-z_]{1,24}")
+
+
 def _style(value):
-    return value if isinstance(value, str) and re.fullmatch(r"[a-z_]{1,24}", value) else ""
+    return value if isinstance(value, str) and _STYLE_RE.fullmatch(value) else ""
 
 
 def _cycle_view(c):
@@ -1862,10 +1925,11 @@ def _cycle_view(c):
 
 
 def _saved_lights_view(value):
-    out = []
+    out, seen = [], set()
     for x in value[:100] if isinstance(value, list) else []:
         ident = _light_id(x.get("id")) if isinstance(x, dict) else None
-        if ident and all(y["id"] != ident for y in out):
+        if ident and ident not in seen:
+            seen.add(ident)
             out.append({"id": ident, "name": _text(x.get("name"), 40) or "Light",
                         "style": _style(x.get("style")), "colors": _colors(x.get("colors"), 8)})
     return out
@@ -2655,8 +2719,10 @@ class Limiter:
             return mine >= 5 or len(self.fails) >= 20
 
     def fail(self, ip):
+        now = time.monotonic()
         with self.lock:
-            self.fails.append((time.monotonic(), ip))
+            self.fails = [(t, i) for t, i in self.fails if now - t < 600]
+            self.fails.append((now, ip))
 
 
 LIMITER = Limiter()
@@ -2669,6 +2735,7 @@ TAILNET_V4 = ipaddress.ip_network("100.64.0.0/10")
 TAILNET_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
 
 
+@functools.lru_cache(maxsize=256)
 def private(ip):
     try:
         addr = ipaddress.ip_address(ip)
@@ -2718,7 +2785,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def cookie_token(self):
         cookies = self.headers.get("Cookie", "")
-        m = re.search(rf"(?:^|;\s*){COOKIE}=([0-9a-f]{{64}})", cookies)
+        m = _COOKIE_RE.search(cookies)
         return m.group(1) if m else ""
 
     def authed(self):
@@ -2736,7 +2803,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if matched is None:
             return False
         since = matched.get("since") if isinstance(matched, dict) else None
-        if isinstance(since, (int, float)) and now - since > TOKEN_AGE:
+        if not isinstance(since, bool) and isinstance(since, (int, float)) and math.isfinite(since) and now - since > TOKEN_AGE:
             return False
         return True
 
