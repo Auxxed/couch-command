@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 """Couch Command: a phone remote for the living room. Standard library only.
 
-  couchd.py serve [--port N]         run the web server (default port 8787)
-  couchd.py pin                      show the PINs that sign in
-  couchd.py pin --new                new PIN; drops extra PINs, signs every phone out
-  couchd.py pin --add NNNN           also accept NNNN
-  couchd.py pin --remove NNNN        stop accepting an extra PIN
-  couchd.py devices                  list signed-in devices
-  couchd.py devices --revoke ID|all  sign out one device (hash prefix) or all devices
+  couchd.py serve [--host ADDR] [--port N]  run the web server (default ::/0.0.0.0:8787)
+  couchd.py pin                             show the PINs that sign in
+  couchd.py pin --new                       new PIN; drops extra PINs, signs every phone out
+  couchd.py pin --add NNNN                  also accept NNNN
+  couchd.py pin --remove NNNN               stop accepting an extra PIN
+  couchd.py devices                         list signed-in devices
+  couchd.py devices --revoke ID|all         sign out one device (hash prefix) or all devices
+  couchd.py doctor                          check local integrations, permissions, and LAN URL
 
-TV and Streamer control go through the auxxed.tvremote bar plugin
-(`omarchy-shell tv ...`), so there is one connection to each device.
-The TV as a PC display reuses the flag that ~/.config/hypr/monitors.lua reads.
-The Puffco Peak card asks the QuickPuff daemon's socket for its status and can
-pick a profile or stop a heat cycle, nothing else: the phone never heats it.
+Optional environment overrides (defaults work out of the box):
+  COUCH_TV_DESC       Hyprland monitor description prefix for HDMI TV mode
+  COUCH_AUDIO_CARD    PipeWire/PulseAudio ALSA card name for TV/desk audio switching
+  COUCH_STEAM_DIR     Steam data directory (default ~/.local/share/Steam)
+  COUCH_LUTRIS_DIR    Lutris data directory (default ~/.local/share/lutris)
 
 State lives in $XDG_STATE_HOME/couch-command/config.json.
 """
@@ -61,14 +62,14 @@ TV_FLAG = os.path.join(RUNTIME, "tv-display-enabled")
 THEME = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"),
                      "omarchy/current/theme/colors.toml")
 TV_BRIDGE = os.path.join(HOME, ".config/omarchy/plugins/auxxed.tvremote/bridge/tv.py")
-STEAM = os.path.join(HOME, ".local/share/Steam")
-LUTRIS = os.path.join(HOME, ".local/share/lutris")
+STEAM = os.environ.get("COUCH_STEAM_DIR") or os.path.join(HOME, ".local/share/Steam")
+LUTRIS = os.environ.get("COUCH_LUTRIS_DIR") or os.path.join(HOME, ".local/share/lutris")
 
 # Matched by description, not port: the TV's connector name has changed before
 # (HDMI-A-1 -> HDMI-A-2). Hyprland accepts "desc:" wherever it takes a monitor.
-TV_DESC = "LG Electronics LG TV SSCR2"
+TV_DESC = os.environ.get("COUCH_TV_DESC") or "LG Electronics LG TV SSCR2"
 TV_OUTPUT = f"desc:{TV_DESC}"
-AUDIO_CARD = "alsa_card.pci-0000_01_00.1"
+AUDIO_CARD = os.environ.get("COUCH_AUDIO_CARD") or "alsa_card.pci-0000_01_00.1"
 AUDIO = {
     "tv": ("output:hdmi-stereo", "alsa_output.pci-0000_01_00.1.hdmi-stereo"),
     "desk": ("output:hdmi-stereo-extra2", "alsa_output.pci-0000_01_00.1.hdmi-stereo-extra2"),
@@ -3196,11 +3197,48 @@ class DualStackServer(Server):
         super().server_bind()
 
 
-def bind_server(port):
+def bind_server(port, host=None):
+    if host:
+        if ":" in host:
+            return DualStackServer((host, port), Handler)
+        return Server((host, port), Handler)
     try:
         return DualStackServer(("::", port), Handler)
     except OSError:
         return Server(("0.0.0.0", port), Handler)
+
+
+def _guess_lan_ip():
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 80))
+            return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+
+
+def cmd_doctor():
+    print("Couch Command doctor")
+    print(f"  Config:      {CONFIG}")
+    print(f"  LAN address: http://{_guess_lan_ip()}:8787")
+    checks = [
+        ("PC touchpad (/dev/uinput)", os.access("/dev/uinput", os.W_OK),
+         "add your user to the input group or udev rule for /dev/uinput"),
+        ("Steam library", os.path.isdir(STEAM), f"not found at {STEAM}"),
+        ("Lutris library", os.path.isdir(LUTRIS), f"optional ({LUTRIS})"),
+        ("TV Remote bridge", os.path.isfile(TV_BRIDGE), "optional (auxxed.tvremote plugin)"),
+        ("QuickPuff socket", os.path.exists(os.environ.get("QUICKPUFF_SOCKET") or os.path.join(RUNTIME, "quickpuff.sock")),
+         "optional (QuickPuff daemon)"),
+        ("Desk lights CLI", bool(shutil.which("omarchy-shell") or shutil.which("openrgb")),
+         "optional (omarchy-shell lights / openrgb)"),
+        ("Claude CLI", bool(shutil.which("claude")), "optional (Agents tab)"),
+        ("Antigravity CLI", bool(shutil.which("agy")), "optional (Agents tab)"),
+    ]
+    for label, ok, hint in checks:
+        mark = "OK  " if ok else "SKIP"
+        extra = "" if ok else f" — {hint}"
+        print(f"  [{mark}] {label}{extra}")
+    return 0
 
 
 def cmd_devices(args):
@@ -3243,9 +3281,14 @@ def cmd_devices(args):
 
 def main():
     args = sys.argv[1:]
-    if not args or args[0] not in ("serve", "pin", "devices"):
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0 if args else 2
+    if args[0] not in ("serve", "pin", "devices", "doctor"):
         print(__doc__)
         return 2
+    if args[0] == "doctor":
+        return cmd_doctor()
     if args[0] == "devices":
         return cmd_devices(args[1:])
     if args[0] == "pin":
@@ -3272,6 +3315,13 @@ def main():
         print("\n".join(all_pins(cfg)))
         return 0
     port = 8787
+    host = None
+    if "--host" in args:
+        i = args.index("--host") + 1
+        if i >= len(args) or not args[i]:
+            print("host must be a non-empty address", file=sys.stderr)
+            return 2
+        host = args[i]
     if "--port" in args:
         i = args.index("--port") + 1
         try:
@@ -3283,11 +3333,12 @@ def main():
             return 2
     with _cfg_lock:
         cfg = load_config()
-    httpd = bind_server(port)
+    httpd = bind_server(port, host=host)
     threading.Thread(target=watch_input, daemon=True).start()
     if os.path.exists(PICTURE_FLAG):
         watch_picture(cfg)   # restarted mid-stream (an update): still owe the TV its films picture
-    print(f"Couch Command on http://0.0.0.0:{port}", flush=True)
+    display_host = host or "0.0.0.0"
+    print(f"Couch Command on http://{display_host}:{port}", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
