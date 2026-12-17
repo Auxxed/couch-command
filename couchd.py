@@ -3260,13 +3260,21 @@ def bedroom_volume(cfg, action):
 
 
 def bedroom_key(name, long=False):
-    if not long and name in ONN_MEDIA:
+    if long:
+        try:
+            onn_bridge("longpress", ONN_KEYS[name], timeout=6)
+            return
+        except RuntimeError:
+            pass
+        ONN.key(ONN_KEYS[name], long=True)
+        return
+    if name in ONN_MEDIA:
         try:
             onn_bridge("media", ONN_MEDIA[name], timeout=6)
             return
         except RuntimeError:
             pass
-    ONN.key(ONN_KEYS[name], long=long)
+    ONN.key(ONN_KEYS[name])
 
 
 def bedroom_route(path, data):

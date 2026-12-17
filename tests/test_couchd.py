@@ -1802,7 +1802,7 @@ class Bedroom(WebCase):
         self.assertEqual(self.post("/api/bedroom/key", {"key": "explode"})[0], 400)
         self.assertEqual(self.onn_log(3), ['atv {"op": "key", "key": "DPAD_UP"}',
                                            'atv {"op": "key", "key": "DPAD_CENTER"}',
-                                           'atv {"op": "key", "key": "DPAD_CENTER", "long": true}'])
+                                           'adb longpress DPAD_CENTER'])
 
     def test_play_pause_goes_to_the_media_session(self):
         self.assertEqual(self.post("/api/bedroom/key", {"key": "playpause"})[0], 200)
