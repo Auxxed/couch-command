@@ -367,6 +367,7 @@ class Server(WebCase):
         open(LOG, "w").close()
         self.assertEqual(self.request("POST", "/api/tv", {"action": "up"}, cookie)[0], 200)
         self.assertEqual(self.request("POST", "/api/tv/key", {"key": "ok"}, cookie)[0], 200)
+        self.assertEqual(self.request("POST", "/api/tv/key", {"key": "ok", "long": True}, cookie)[0], 200)
         self.assertEqual(self.request("POST", "/api/tv/key", {"key": "rm -rf"}, cookie)[0], 400)
         self.assertEqual(self.request("POST", "/api/tv/input", {"id": "streamer"}, cookie)[0], 200)
         self.assertEqual(self.request("POST", "/api/tv/app", {"name": "SmartTube"}, cookie)[0], 200)
@@ -375,6 +376,7 @@ class Server(WebCase):
             calls = f.read().split("\n")
         self.assertIn("tv up", calls)
         self.assertIn("tv key ok", calls)
+        self.assertIn("tv key ok_long", calls)
         self.assertIn("tv input HDMI_1", calls)
         self.assertIn("tv app SmartTube", calls)
 
@@ -1796,9 +1798,11 @@ class Bedroom(WebCase):
     def test_keys_go_to_the_onn(self):
         self.assertEqual(self.post("/api/bedroom/key", {"key": "up"})[0], 200)
         self.assertEqual(self.post("/api/bedroom/key", {"key": "ok"})[0], 200)
+        self.assertEqual(self.post("/api/bedroom/key", {"key": "ok", "long": True})[0], 200)
         self.assertEqual(self.post("/api/bedroom/key", {"key": "explode"})[0], 400)
-        self.assertEqual(self.onn_log(2), ['atv {"op": "key", "key": "DPAD_UP"}',
-                                           'atv {"op": "key", "key": "DPAD_CENTER"}'])
+        self.assertEqual(self.onn_log(3), ['atv {"op": "key", "key": "DPAD_UP"}',
+                                           'atv {"op": "key", "key": "DPAD_CENTER"}',
+                                           'atv {"op": "key", "key": "DPAD_CENTER", "long": true}'])
 
     def test_play_pause_goes_to_the_media_session(self):
         self.assertEqual(self.post("/api/bedroom/key", {"key": "playpause"})[0], 200)

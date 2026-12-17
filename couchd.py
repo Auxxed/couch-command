@@ -2772,8 +2772,11 @@ class Onn:
                 self.stop_locked()
                 raise RuntimeError("lost the bedroom onn, try again")
 
-    def key(self, name):
-        self.send({"op": "key", "key": name})
+    def key(self, name, long=False):
+        msg = {"op": "key", "key": name}
+        if long:
+            msg["long"] = True
+        self.send(msg)
 
     def status(self):
         paired = onn_paired()
@@ -3256,14 +3259,14 @@ def bedroom_volume(cfg, action):
     ONN.key(ONN_VOLUME[action])
 
 
-def bedroom_key(name):
-    if name in ONN_MEDIA:
+def bedroom_key(name, long=False):
+    if not long and name in ONN_MEDIA:
         try:
             onn_bridge("media", ONN_MEDIA[name], timeout=6)
             return
         except RuntimeError:
             pass
-    ONN.key(ONN_KEYS[name])
+    ONN.key(ONN_KEYS[name], long=long)
 
 
 def bedroom_route(path, data):
@@ -3298,7 +3301,7 @@ def bedroom_route(path, data):
     if path == "/api/bedroom/key":
         if data.get("key") not in ONN_KEYS:
             raise ValueError("unknown key")
-        bedroom_key(data["key"])
+        bedroom_key(data["key"], long=bool(data.get("long")))
         return {}
     if path == "/api/bedroom/app":
         pkg = str(data.get("pkg", ""))
@@ -3664,9 +3667,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             find_remote()
             return {}
         if path == "/api/tv/key":
-            if data.get("key") not in KEYS:
+            key = data.get("key")
+            if key not in KEYS:
                 raise ValueError("unknown key")
-            tv("key", data["key"])
+            tv("key", f"{key}_long" if data.get("long") else key)
             return {}
         if path == "/api/tv/app":
             name = str(data.get("name", ""))[:40]

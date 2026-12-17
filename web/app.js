@@ -605,26 +605,88 @@ $$('[data-tv="up"], [data-tv="down"]').forEach((b) => {
   b.addEventListener("contextmenu", (e) => e.preventDefault());
 });
 
-// D-pad keys repeat while held.
+// D-pad keys repeat while held; OK supports short tap and long press.
 $$("[data-key]").forEach((b) => {
-  let delay = 0, repeat = 0;
-  const send = () => {
-    buzz();
-    api(bedroom() ? "/api/bedroom/key" : "/api/tv/key", { key: b.dataset.key }).catch((e) => toast(e.message, true));
+  const key = b.dataset.key;
+  const send = (long = false) => {
+    if (long && navigator.vibrate) navigator.vibrate(25);
+    else buzz();
+    const body = long ? { key, long: true } : { key };
+    api(bedroom() ? "/api/bedroom/key" : "/api/tv/key", body).catch((e) => toast(e.message, true));
   };
+
+  if (key === "ok") {
+    let holdTimer = 0, flashTimer = 0;
+    let activeId = null, startX = 0, startY = 0, firedLong = false;
+    const reset = () => {
+      clearTimeout(holdTimer);
+      holdTimer = 0;
+      activeId = null;
+      b.classList.remove("holding");
+    };
+    b.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 && e.pointerType === "mouse") return;
+      e.preventDefault();
+      reset();
+      activeId = e.pointerId;
+      startX = e.clientX;
+      startY = e.clientY;
+      firedLong = false;
+      try { b.setPointerCapture(e.pointerId); } catch { /* synthetic event */ }
+      b.classList.add("holding");
+      holdTimer = setTimeout(() => {
+        holdTimer = 0;
+        firedLong = true;
+        b.classList.remove("holding");
+        b.classList.add("long-fired");
+        clearTimeout(flashTimer);
+        flashTimer = setTimeout(() => b.classList.remove("long-fired"), 350);
+        send(true);
+      }, 450);
+    });
+    b.addEventListener("pointermove", (e) => {
+      if (activeId !== e.pointerId || firedLong) return;
+      if (Math.hypot(e.clientX - startX, e.clientY - startY) > 24) {
+        try { b.releasePointerCapture(e.pointerId); } catch { /* already released */ }
+        reset();
+      }
+    });
+    b.addEventListener("pointerup", (e) => {
+      if (activeId !== e.pointerId) return;
+      try { b.releasePointerCapture(e.pointerId); } catch { /* already released */ }
+      const wasLong = firedLong;
+      reset();
+      if (!wasLong) send(false);
+    });
+    b.addEventListener("pointercancel", (e) => {
+      if (activeId !== e.pointerId) return;
+      try { b.releasePointerCapture(e.pointerId); } catch { /* already released */ }
+      reset();
+    });
+    b.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        send(e.shiftKey);
+      }
+    });
+    b.addEventListener("contextmenu", (e) => e.preventDefault());
+    return;
+  }
+
+  let delay = 0, repeat = 0;
   const stop = () => { clearTimeout(delay); clearInterval(repeat); delay = 0; repeat = 0; };
   b.addEventListener("pointerdown", (e) => {
     e.preventDefault();
     stop();
-    send();
-    if (["up", "down", "left", "right"].includes(b.dataset.key)) {
-      delay = setTimeout(() => { repeat = setInterval(send, 160); }, 450);
+    send(false);
+    if (["up", "down", "left", "right"].includes(key)) {
+      delay = setTimeout(() => { repeat = setInterval(() => send(false), 160); }, 450);
     }
   });
   b.addEventListener("keydown", (e) => {
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
-      send();
+      send(false);
     }
   });
   ["pointerup", "pointerleave", "pointercancel"].forEach((ev) => b.addEventListener(ev, stop));
