@@ -192,6 +192,7 @@ function render() {
   $("#status-text").textContent = on
     ? `TV on · ${tv.input ? inputName(tv.input) : "—"}`
     : tv.online ? "TV screen off" : "TV off";
+  renderPowerSwitch(on);
 
   const vol = $("#vol-read");
   vol.textContent = on && tv.volume != null ? String(tv.volume) : "··";
@@ -387,6 +388,7 @@ function renderBedroom() {
   const lit = tvOn || (!tv.online && onnOn);
   $("#status-dot").className = lit ? "dot on" : "dot";
   $("#status-text").textContent = text;
+  renderPowerSwitch(lit);
 
   // The Roku TV doesn't report its volume, so the middle button is just mute.
   const vol = $("#vol-read");
@@ -421,6 +423,8 @@ $$("#rooms button").forEach((b) => b.addEventListener("click", () => {
   showRoom();
   $("#status-text").textContent = "Connecting…";
   $("#status-dot").className = "dot";
+  clearPowerPending();
+  renderPowerSwitch(false);
   if (!bedroom()) $("#vol-read").textContent = "··";
   renderNowPlaying(null);
   clearTimeout(bedNPTimer);
@@ -429,6 +433,145 @@ $$("#rooms button").forEach((b) => b.addEventListener("click", () => {
 }));
 
 // --- remote ------------------------------------------------------------------
+
+const powerEl = $("#power-switch");
+const powerThumb = powerEl ? powerEl.querySelector(".power-thumb") : null;
+let powerPending = null;   // { room, target, until }
+let powerPendingTimer = 0;
+let powerDrag = null;      // { id, startX, startOn, travel, ratio, moved }
+
+function currentPowerOn() {
+  if (bedroom()) {
+    const onn = (bed && bed.onn) || {};
+    const tv = (bed && bed.tv) || {};
+    const tvOn = !!(tv.online && tv.power === "PowerOn");
+    const onnOn = !!(onn.connected && onn.on === true);
+    return tvOn || (!tv.online && onnOn);
+  }
+  const tv = (state && state.tv) || {};
+  return !!(tv.online && tv.power === "Active");
+}
+
+function clearPowerPending() {
+  clearTimeout(powerPendingTimer);
+  powerPendingTimer = 0;
+  powerPending = null;
+  if (powerEl) powerEl.classList.remove("pending");
+}
+
+function renderPowerSwitch(actualOn) {
+  if (!powerEl || powerDrag) return;
+  const on = !!actualOn;
+  if (powerPending && powerPending.room === room) {
+    if (on === powerPending.target || Date.now() >= powerPending.until) {
+      clearPowerPending();
+    } else {
+      powerEl.setAttribute("aria-checked", String(powerPending.target));
+      powerEl.classList.add("pending");
+      return;
+    }
+  } else if (powerPending) {
+    clearPowerPending();
+  }
+  powerEl.setAttribute("aria-checked", String(on));
+  powerEl.classList.remove("pending");
+}
+
+async function sendPower(nextOn) {
+  if (!powerEl) return;
+  const target = !!nextOn;
+  const forRoom = room;
+  const holdMs = target ? 10000 : 5000;
+  clearTimeout(powerPendingTimer);
+  powerPending = { room: forRoom, target, until: Date.now() + holdMs };
+  powerEl.setAttribute("aria-checked", String(target));
+  powerEl.classList.add("pending");
+  powerPendingTimer = setTimeout(() => {
+    if (powerPending && powerPending.room === forRoom) {
+      clearPowerPending();
+      renderPowerSwitch(currentPowerOn());
+    }
+  }, holdMs + 50);
+
+  const path = forRoom === "bedroom" ? "/api/bedroom/tv" : "/api/tv";
+  const label = target ? "Turning TV on…" : "Turning TV off…";
+  const res = await act(path, { action: target ? "on" : "off" }, label);
+  if (!res && powerPending && powerPending.room === forRoom) {
+    clearPowerPending();
+    renderPowerSwitch(currentPowerOn());
+  }
+}
+
+if (powerEl) {
+  let lastPointerUpAt = 0;
+  const finishDrag = (e, cancelled) => {
+    if (!powerDrag || e.pointerId !== powerDrag.id) return;
+    lastPointerUpAt = Date.now();
+    const d = powerDrag;
+    powerDrag = null;
+    try { powerEl.releasePointerCapture(e.pointerId); } catch { /* already released */ }
+    powerEl.classList.remove("dragging", "drag-on");
+    powerEl.style.removeProperty("--slide");
+    powerEl.style.removeProperty("--travel");
+    if (cancelled) {
+      renderPowerSwitch(currentPowerOn());
+      return;
+    }
+    if (!d.moved) {
+      sendPower(!d.startOn);
+    } else {
+      const target = d.ratio >= 0.5;
+      if (target !== d.startOn) sendPower(target);
+      else renderPowerSwitch(currentPowerOn());
+    }
+  };
+
+  powerEl.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 && e.pointerType === "mouse") return;
+    e.preventDefault();
+    const startOn = powerEl.getAttribute("aria-checked") === "true";
+    const pad = 6;
+    const travel = Math.max(16, powerEl.clientWidth - (powerThumb ? powerThumb.offsetWidth : 26) - pad);
+    const ratio = startOn ? 1 : 0;
+    powerDrag = { id: e.pointerId, startX: e.clientX, startOn, travel, ratio, moved: false };
+    try { powerEl.setPointerCapture(e.pointerId); } catch { /* synthetic event */ }
+    powerEl.style.setProperty("--travel", `${travel}px`);
+    powerEl.style.setProperty("--slide", String(ratio));
+    powerEl.classList.add("dragging");
+    powerEl.classList.toggle("drag-on", startOn);
+  });
+
+  powerEl.addEventListener("pointermove", (e) => {
+    if (!powerDrag || e.pointerId !== powerDrag.id) return;
+    const dx = e.clientX - powerDrag.startX;
+    if (Math.abs(dx) >= 5) powerDrag.moved = true;
+    const base = powerDrag.startOn ? 1 : 0;
+    const ratio = Math.max(0, Math.min(1, base + dx / powerDrag.travel));
+    powerDrag.ratio = ratio;
+    powerEl.style.setProperty("--slide", ratio.toFixed(3));
+    powerEl.classList.toggle("drag-on", ratio >= 0.5);
+  });
+
+  powerEl.addEventListener("pointerup", (e) => finishDrag(e, false));
+  powerEl.addEventListener("pointercancel", (e) => finishDrag(e, true));
+  powerEl.addEventListener("click", () => {
+    if (Date.now() - lastPointerUpAt < 400) return;
+    sendPower(powerEl.getAttribute("aria-checked") !== "true");
+  });
+  powerEl.addEventListener("contextmenu", (e) => e.preventDefault());
+  powerEl.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      sendPower(powerEl.getAttribute("aria-checked") !== "true");
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      sendPower(true);
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      sendPower(false);
+    }
+  });
+}
 
 document.addEventListener("click", (e) => {
   const b = e.target.closest("[data-tv]");

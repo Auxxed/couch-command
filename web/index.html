@@ -45,8 +45,10 @@
       <button class="night-btn" id="btn-goodnight" aria-label="Goodnight" aria-haspopup="dialog">
         <svg viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></svg>
       </button>
-      <button class="power" data-tv="power" aria-label="TV power">
-        <svg viewBox="0 0 24 24"><path d="M12 3v9M6.3 6.3a8 8 0 1 0 11.4 0"/></svg>
+      <button type="button" class="power-switch" id="power-switch" role="switch" aria-checked="false" aria-label="TV power">
+        <span class="power-thumb" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M12 3v9M6.3 6.3a8 8 0 1 0 11.4 0"/></svg>
+        </span>
       </button>
     </header>
 
