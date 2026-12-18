@@ -59,6 +59,7 @@ WEB = os.path.join(HERE, "web")
 HOME = os.path.expanduser("~")
 STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "couch-command")
 CONFIG = os.path.join(STATE_DIR, "config.json")
+CONFIG_LOCK = os.path.join(STATE_DIR, "config.lock")
 RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
 TV_FLAG = os.path.join(RUNTIME, "tv-display-enabled")
 THEME = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"),
@@ -105,7 +106,52 @@ TOKEN_AGE = 365 * 24 * 3600
 
 # --- config -----------------------------------------------------------------------------
 
-_cfg_lock = threading.Lock()
+class _ConfigLock:
+    """Thread lock plus an OS file lock around one config read-modify-write.
+
+    The server, `couchd.py pin`, and `couchd.py devices` are different processes.
+    A threading.Lock does not cover that, so one of them can save a stale copy
+    over the other's update. Hold this from the load through the save.
+    """
+
+    def __init__(self):
+        self._thread = threading.Lock()
+        self._local = threading.local()
+
+    def __enter__(self):
+        if getattr(self._local, "depth", 0):
+            self._local.depth += 1
+            return self
+        self._thread.acquire()
+        fd = None
+        try:
+            os.makedirs(os.path.dirname(CONFIG_LOCK), mode=0o700, exist_ok=True)
+            fd = os.open(CONFIG_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except BaseException:
+            if fd is not None:
+                os.close(fd)
+            self._thread.release()
+            raise
+        self._fd = fd
+        self._local.depth = 1
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self._local.depth -= 1
+        if self._local.depth:
+            return False
+        fd, self._fd = self._fd, None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+        finally:
+            self._thread.release()
+        return False
+
+
+_cfg_lock = _ConfigLock()
 _cfg_cache = {"key": None, "cfg": None}
 
 
