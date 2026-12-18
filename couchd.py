@@ -3426,6 +3426,34 @@ class Limiter:
 
 LIMITER = Limiter()
 
+# Covers and the web UI. Anything larger is refused instead of read whole:
+# a cover path can point at a giant file, and reading it would kill couchd.
+SERVE_MAX = 8 << 20
+
+
+def read_capped(path, limit):
+    """Bytes of a regular file that fits in limit, or None.
+
+    Stats first and never reads more than limit + 1 bytes, so a huge cover
+    or web file cannot be pulled into memory.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            return None
+        data = os.read(fd, limit + 1)
+        if len(data) > limit:
+            return None
+        return data
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
 
 # Tailscale hands out addresses from the carrier-grade NAT block, which Python
 # does not count as private. The PC sits behind the home router with no port
@@ -3599,10 +3627,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             g = find_game(m.group(1))
             if not g or not g["art"]:
                 return self.error(404, "no art")
-            try:
-                with open(g["art"], "rb") as f:
-                    data = f.read()
-            except OSError:
+            data = read_capped(g["art"], SERVE_MAX)
+            if data is None:
                 return self.error(404, "no art")
             return self.send(200, data, mimetypes.guess_type(g["art"])[0] or "image/jpeg",
                              headers=[("Cache-Control", "private, max-age=86400")])
@@ -4230,8 +4256,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         web_root = os.path.realpath(WEB)
         if rel.startswith("..") or os.path.commonpath([web_root, full]) != web_root or not os.path.isfile(full):
             return self.error(404, "not found")
-        with open(full, "rb") as f:
-            data = f.read()
+        data = read_capped(full, SERVE_MAX)
+        if data is None:
+            return self.error(404, "not found")
         ctype = {".webmanifest": "application/manifest+json", ".js": "text/javascript; charset=utf-8",
                  ".css": "text/css; charset=utf-8", ".html": "text/html; charset=utf-8",
                  ".svg": "image/svg+xml"}.get(os.path.splitext(full)[1], "application/octet-stream")
