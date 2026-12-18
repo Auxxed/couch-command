@@ -2170,18 +2170,17 @@ function decodeImageFallback(blob) {
 }
 
 function handleBinaryFrame(buf) {
-  if (!pcStreamActive || buf.byteLength <= 8) return;
-  const view = new DataView(buf);
-  const gen = view.getUint32(0);
-  const seq = view.getUint32(4);
-  if (gen !== pcWatchGen) return;
-  // Always ack immediately upon arrival/queueing so the pipeline stays smooth,
-  // while coalescing to the latest frame if the decoder is currently busy.
-  if (scrDecoding) {
-    scrQueuedBuf = { buf, gen, seq };
+  // Ack before decode. The server stops sending once a couple of frames are
+  // unacked, so waiting for JPEG decode stalls the live screen.
+  const plan = planBinaryFrame(
+    { active: pcStreamActive, decoding: scrDecoding, watchGen: pcWatchGen }, buf);
+  if (plan.ack) pcWsSendJson({ type: "ack", gen: plan.gen, seq: plan.seq });
+  if (!plan.use) return;
+  if (plan.queue) {
+    scrQueuedBuf = { buf, gen: plan.gen, seq: plan.seq };
     return;
   }
-  decodeAndQueueFrame(buf, gen, seq);
+  decodeAndQueueFrame(buf, plan.gen, plan.seq);
 }
 
 async function decodeAndQueueFrame(buf, gen, seq) {
@@ -2197,10 +2196,9 @@ async function decodeAndQueueFrame(buf, gen, seq) {
       if (scrPendingBitmap && typeof scrPendingBitmap.close === "function") scrPendingBitmap.close();
       scrPendingBitmap = bmp;
       if (!scrDrawRaf) scrDrawRaf = requestAnimationFrame(drawPendingBitmap);
-      pcWsSendJson({ type: "ack", gen, seq });
     }
   } catch {
-    pcWsSendJson({ type: "ack", gen, seq });
+    // Already acked on arrival. A bad JPEG is dropped.
   } finally {
     scrDecoding = false;
     const next = scrQueuedBuf;
