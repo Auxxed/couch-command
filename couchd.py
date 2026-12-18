@@ -78,7 +78,7 @@ AUDIO = {
     "desk": ("output:hdmi-stereo-extra2", "alsa_output.pci-0000_01_00.1.hdmi-stereo-extra2"),
 }
 DEFAULTS = {"pc_input": "HDMI_2", "streamer_input": "HDMI_1", "ps5_input": "",
-            "roku_host": "10.0.0.108", "bedroom_input": "",
+            "roku_host": "", "bedroom_input": "",
             # Game Night: "stream" (Sunshine -> Moonlight on the Streamer, no cable) or "hdmi".
             "game_night": "stream", "stream_app": "Steam",
             # The TV's picture on the Streamer's input during a stream, and the one to put back.
@@ -3065,6 +3065,8 @@ def onn_apps(fresh=False):
 # Roku TV over ECP
 
 def roku_call(host, method, path, timeout=2.5):
+    if not host:
+        raise OSError("no Roku TV set up (roku_host in config.json)")
     conn = http.client.HTTPConnection(host, ROKU_PORT, timeout=timeout)
     try:
         conn.request(method, path, body=b"" if method == "POST" else None)

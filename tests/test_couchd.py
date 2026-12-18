@@ -175,7 +175,7 @@ class Parsing(unittest.TestCase):
 
     def test_private_addresses(self):
         for ip in ("10.0.0.5", "192.168.1.2", "127.0.0.1", "::1", "::ffff:10.0.0.9",
-                   "100.121.207.60", "::ffff:100.90.18.63", "fd7a:115c:a1e0::1"):
+                   "100.101.102.103", "::ffff:100.90.18.63", "fd7a:115c:a1e0::1"):
             self.assertTrue(couchd.private(ip), ip)
         for ip in ("8.8.8.8", "100.64.0.1x", "", "100.128.0.1", "2606:4700::1"):
             self.assertFalse(couchd.private(ip), ip)
