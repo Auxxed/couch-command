@@ -1800,9 +1800,12 @@ class Bedroom(WebCase):
         self.assertEqual(self.post("/api/bedroom/key", {"key": "ok"})[0], 200)
         self.assertEqual(self.post("/api/bedroom/key", {"key": "ok", "long": True})[0], 200)
         self.assertEqual(self.post("/api/bedroom/key", {"key": "explode"})[0], 400)
-        self.assertEqual(self.onn_log(3), ['atv {"op": "key", "key": "DPAD_UP"}',
-                                           'atv {"op": "key", "key": "DPAD_CENTER"}',
-                                           'adb longpress DPAD_CENTER'])
+        lines = self.onn_log(3)
+        # Taps go through the atv helper and the long press through adb: two channels, so
+        # only the order within each one is fixed.
+        self.assertEqual([l for l in lines if l.startswith("atv ")],
+                         ['atv {"op": "key", "key": "DPAD_UP"}', 'atv {"op": "key", "key": "DPAD_CENTER"}'])
+        self.assertEqual([l for l in lines if l.startswith("adb ")], ['adb longpress DPAD_CENTER'])
 
     def test_play_pause_goes_to_the_media_session(self):
         self.assertEqual(self.post("/api/bedroom/key", {"key": "playpause"})[0], 200)
