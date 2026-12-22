@@ -138,6 +138,7 @@ Environment variables, if the defaults do not match the machine:
 ```bash
 python3 -I tests/test_couchd.py
 python3 -I tests/test_home.py
+python3 -I tests/test_hardening.py
 python3 -I tests/test_update.py
 python3 -I tests/test_bedroom_stream.py
 python3 tests/property_check.py    # needs hypothesis

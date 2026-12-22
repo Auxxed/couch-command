@@ -184,10 +184,18 @@ def load_config():
             return _clone_cfg(_cfg_cache["cfg"])
         with open(CONFIG) as f:
             cfg = json.load(f)
-    except (OSError, ValueError):
+    except FileNotFoundError:
         cfg = {}
+    except ValueError:
+        cfg = None
+    # Any other OSError is raised: a file that can't be read just now must not be written over.
     if not isinstance(cfg, dict):
+        # A typo from editing it by hand: keep it, so the settings in it aren't lost.
+        os.chmod(CONFIG, 0o600)
+        os.replace(CONFIG, CONFIG + ".bad")
+        print(f"{CONFIG} couldn't be read; moved to {CONFIG}.bad and started fresh", file=sys.stderr, flush=True)
         cfg = {}
+        stat_key = None
     changed = False
     if not re.fullmatch(r"\d{4}", str(cfg.get("pin", ""))):
         cfg["pin"] = f"{secrets.randbelow(10000):04d}"
@@ -4153,7 +4161,25 @@ def clean_filename(name):
     name = str(name or "").replace("\\", "/").rsplit("/", 1)[-1]
     name = "".join(c for c in name if c.isprintable()).strip().lstrip(".").strip()
     stem, ext = os.path.splitext(name)
-    return (stem[:120 - len(ext[:16])] + ext[:16]) or "file"
+    ext = ext[:16]
+    stem = stem[:120 - len(ext)]
+    # A file system counts bytes (255), not characters; leave room for " 2".
+    while stem and len((stem + ext).encode("utf-8", "replace")) > 240:
+        stem = stem[:-1]
+    return (stem + ext) or "file"
+
+
+def keep_new(tmp, final):
+    """Move tmp to final unless something is already there. True if it moved."""
+    if os.path.lexists(final):
+        return False
+    try:
+        os.link(tmp, final)  # unlike rename, never replaces a file that appeared meanwhile
+    except FileExistsError:
+        return False
+    except OSError:
+        os.rename(tmp, final)  # a file system without hard links
+    return True
 
 
 def notify(title, body=""):
@@ -4378,15 +4404,18 @@ def running_game(max_age=3.0):
 def close_game(force=False):
     """Ask the running game to quit (SIGTERM to everything its launcher started); force kills."""
     game = running_game(0)
-    if not game:
+    with _running_lock:
+        # Another phone's poll may have looked again since. A pid of 0 would signal couchd itself.
+        root = _running["pid"] if game and (_running["game"] or {}).get("id") == game["id"] else 0
+    if not root:
         raise RuntimeError("no game is running")
-    table, tree = _proc_table(), {_running["pid"]}
+    table, tree = _proc_table(), {root}
     grew = True
     while grew:
         more = {pid for pid, (parent, _) in table.items() if parent in tree} - tree
         tree |= more
         grew = bool(more)
-    targets = tree - {_running["pid"]} or tree
+    targets = tree - {root} or tree
     for pid in targets:
         try:
             os.kill(pid, signal.SIGKILL if force else signal.SIGTERM)
@@ -4698,9 +4727,10 @@ class Timers:
 
     def add(self, name, minutes, what):
         with self.lock:
-            if len(self.items) >= 5:
+            others = [t for t in self.items if t["what"] != what]  # setting it again moves it
+            if len(others) >= 5:
                 raise ValueError("five timers are already set")
-            self.items = [t for t in self.items if t["what"] != what]  # setting it again moves it
+            self.items = others
             item = {"id": secrets.token_hex(4), "name": name, "at": time.time() + minutes * 60, "what": what}
             self.items.append(item)
             self._save_locked()
@@ -5390,32 +5420,41 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.logout()
         try:
             result = self.action(path, data)
-        except (RuntimeError, ValueError, KeyError, TypeError) as e:
+        except (RuntimeError, ValueError, KeyError, TypeError, OverflowError) as e:
             return self.error(400, str(e))
+        except OSError as e:  # a missing program or a full disk: say so, don't drop the connection
+            return self.error(400, f"the PC couldn't do that ({e.strerror or e}: {e.filename or 'no file'})")
         if result is None:
             return self.error(404, "not found")
         self.json({"ok": True, **result})
 
     def login(self, data):
         ip = self.client_address[0]
-        if LIMITER.blocked(ip):
-            return self.error(429, "too many wrong PINs, try again in a few minutes")
         pin = str(data.get("pin", ""))
+        token, refused = "", None
+        # The limit is checked and counted under one lock, so guesses sent all at once
+        # can't all get past it before the first one is counted.
         with _cfg_lock:
-            cfg = load_config()
-            # Check every PIN so the time taken doesn't hint which one matched.
-            matches = [hmac.compare_digest(pin.encode(), p.encode()) for p in all_pins(cfg)]
-            if "code" in data:
-                if not take_pair_code(cfg, data["code"]):
+            if LIMITER.blocked(ip):
+                refused = (429, "too many wrong PINs, try again in a few minutes")
+            else:
+                cfg = load_config()
+                # Check every PIN so the time taken doesn't hint which one matched.
+                matches = [hmac.compare_digest(pin.encode("utf-8", "replace"), p.encode()) for p in all_pins(cfg)]
+                if "code" in data:
+                    if not take_pair_code(cfg, data["code"]):
+                        refused = (403, "that code was used or ran out; make a new one")
+                elif not any(matches):
+                    refused = (403, "wrong PIN")
+                if refused:
                     LIMITER.fail(ip)
-                    return self.error(403, "that code was used or ran out; make a new one")
-            elif not any(matches):
-                LIMITER.fail(ip)
-                return self.error(403, "wrong PIN")
-            token = secrets.token_hex(32)
-            cfg["tokens"][token_hash(token)] = {
-                "device": (self.headers.get("User-Agent") or "")[:120], "since": int(time.time())}
-            save_config(cfg)
+                else:
+                    token = secrets.token_hex(32)
+                    cfg["tokens"][token_hash(token)] = {
+                        "device": (self.headers.get("User-Agent") or "")[:120], "since": int(time.time())}
+                    save_config(cfg)
+        if refused:
+            return self.error(*refused)
         cookie = f"{COOKIE}={token}; Max-Age={TOKEN_AGE}; Path=/; HttpOnly; SameSite=Strict"
         self.json({"ok": True}, headers=[("Set-Cookie", cookie)])
 
@@ -5451,8 +5490,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             stem, ext = os.path.splitext(name)
             for n in range(1, 1000):
                 final = os.path.join(folder, name if n == 1 else f"{stem} {n}{ext}")
-                if not os.path.lexists(final):
-                    os.rename(tmp, final)
+                if keep_new(tmp, final):
                     break
             else:
                 return self.error(400, "too many files with that name")
@@ -5962,6 +6000,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     sent_at = sess["sent_at"]
 
                 if now >= next_ping:
+                    if not self.authed():  # signed out from another phone or the desk
+                        break
                     _ws_send_frame(conn, write_lock, 0x9, b"cc")
                     next_ping = now + WS_PING_INTERVAL
 
@@ -6063,7 +6103,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             self.connection.settimeout(10.0)
             frame = first
+            check_at = 0.0
             while True:
+                if time.monotonic() >= check_at:
+                    if not self.authed():
+                        return
+                    check_at = time.monotonic() + WS_PING_INTERVAL
                 part = (
                     b"--frame\r\n"
                     b"Content-Type: image/jpeg\r\n"
