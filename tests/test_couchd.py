@@ -1315,6 +1315,33 @@ print(json.dumps({{"ok": True}}))
         couchd.detach = self.launched.append
         couchd.sunshine = lambda path, body=None: self.api.append(path) or {"status": True}
 
+    def test_volume_moves_by_one_whatever_the_plugins_step(self):
+        cookie = self.login()
+        saved = couchd.tv_driver, couchd.tv, couchd.tv_status
+        self.addCleanup(lambda: [setattr(couchd, n, f) for n, f in zip(("tv_driver", "tv", "tv_status"), saved)])
+        room = {"online": True, "volume": 24}
+        sent = []
+
+        def tv(verb, *rest, **_):
+            sent.append((verb, *rest))
+            if verb == "volume":
+                room["volume"] = rest[0]
+            return "ok"
+        couchd.tv_driver, couchd.tv, couchd.tv_status = lambda cfg=None: "plugin", tv, lambda: dict(room)
+
+        def press(act):
+            self.assertEqual(self.request("POST", "/api/tv", {"action": act}, cookie)[0], 200)
+            return sent[-1]
+        self.assertEqual([press(a) for a in ("up", "up", "down")], [("volume", 25), ("volume", 26), ("volume", 25)])
+        room["volume"] = 100
+        self.assertEqual(press("up"), ("volume", 100))
+        room["volume"] = 0
+        self.assertEqual(press("down"), ("volume", 0))
+        room.update(online=False)
+        self.assertEqual(press("up"), ("up",))  # no reading to count from: leave it to the plugin
+        couchd.tv_driver, room["online"] = lambda cfg=None: "roku", True
+        self.assertEqual(press("down"), ("down",))
+
     def test_menus_sends_buttons_to_the_tv_itself(self):
         cookie = self.login()
         driver, couchd.tv_driver = couchd.tv_driver, lambda cfg=None: "plugin"

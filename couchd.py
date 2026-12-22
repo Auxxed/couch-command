@@ -1150,6 +1150,18 @@ TV_BUTTONS = {"up": "UP", "down": "DOWN", "left": "LEFT", "right": "RIGHT", "ok"
               "home": "HOME", "settings": "QMENU"}
 
 
+def tv_nudge(cfg, act):
+    """Volume up or down by exactly one, as the phone shows it. The plugin's own up and down move by the
+    step set for its bar widget (2 unless changed)."""
+    if tv_driver(cfg) == "plugin":
+        status = tv_status()
+        now = status.get("volume")
+        if status.get("online") and type(now) is int and 0 <= now <= 100:
+            tv("volume", max(0, min(100, now + (1 if act == "up" else -1))))
+            return
+    tv(act)
+
+
 def tv_button(key):
     ok, out = run(["python3", "-I", "-S", TV_BRIDGE, "button", TV_BUTTONS[key]], timeout=6)
     try:
@@ -5484,7 +5496,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             cfg = load_config()
         if path == "/api/tv":
             act = data.get("action")
-            if act in ("on", "off", "power", "up", "down", "mute"):
+            if act in ("up", "down"):
+                tv_nudge(cfg, act)
+            elif act in ("on", "off", "power", "mute"):
                 tv(act)
             elif act == "volume":
                 tv("volume", max(0, min(100, int(data.get("value", 0)))))
