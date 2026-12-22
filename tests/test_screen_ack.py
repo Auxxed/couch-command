@@ -12,7 +12,7 @@ import sys
 import unittest
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-APP = os.path.join(HERE, "web", "app.js")
+APP = os.path.join(HERE, "web", "pc.js")
 PAGE = os.path.join(HERE, "web", "index.html")
 PROTO = os.path.join(HERE, "web", "screen_proto.js")
 
@@ -27,7 +27,7 @@ def extract_function(src, name):
     marker = f"function {name}("
     start = src.find(marker)
     if start < 0:
-        raise AssertionError(f"{name}() is missing from web/app.js. {FAIL}")
+        raise AssertionError(f"{name}() is missing from web/pc.js. {FAIL}")
     i = src.find("{", start)
     depth = 0
     for j in range(i, len(src)):
@@ -57,9 +57,9 @@ class ScreenAck(unittest.TestCase):
         with open(PAGE) as f:
             html = f.read()
         proto = html.find('src="/screen_proto.js"')
-        app = html.find('src="/app.js"')
-        self.assertGreater(proto, -1, "index.html must load /screen_proto.js before /app.js")
-        self.assertLess(proto, app, "index.html must load /screen_proto.js before /app.js")
+        app = html.find('src="/pc.js"')
+        self.assertGreater(proto, -1, "index.html must load /screen_proto.js before /pc.js")
+        self.assertLess(proto, app, "index.html must load /screen_proto.js before /pc.js")
 
     def test_plan_acks_on_arrival_and_keeps_the_latest(self):
         node = shutil.which("node")

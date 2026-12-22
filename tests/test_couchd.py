@@ -887,7 +887,9 @@ class Peak(WebCase):
 
     def test_heat_commands_are_nowhere_in_the_code(self):
         root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-        for path in [os.path.join(root, "couchd.py")] + glob.glob(os.path.join(root, "web", "*")):
+        files = [p for p in glob.glob(os.path.join(root, "web", "**"), recursive=True) if os.path.isfile(p)]
+        self.assertTrue(any(p.endswith(".js") for p in files))
+        for path in [os.path.join(root, "couchd.py")] + files:
             with open(path, errors="replace") as f:
                 text = f.read()
             for word in ("start_heat", "boost_heat", "/api/peak/heat", "/api/peak/start"):

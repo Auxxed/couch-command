@@ -1,9 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <symbol id="mark" viewBox="0 0 64 64">
-    <rect x="8" y="12" width="48" height="30" rx="5" fill="none" stroke="currentColor" stroke-width="4"/>
-    <path d="M14 52c0-6 4-9 9-9h18c5 0 9 3 9 9" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round"/>
-    <path d="M28 22l10 5-10 5z" fill="currentColor"/>
-  </symbol>
-  <rect width="64" height="64" rx="14" fill="#151E26"/>
-  <use href="#mark" color="#F3B77B"/>
+  <defs>
+    <radialGradient id="glow" cx=".5" cy=".42" r=".62"><stop offset="0" stop-color="#F3B77B"/><stop offset=".55" stop-color="#8A4B3A"/><stop offset="1" stop-color="#151A26"/></radialGradient>
+  </defs>
+  <rect width="64" height="64" fill="#10141E"/>
+  <rect width="64" height="64" fill="url(#glow)" opacity=".85"/>
+  <rect x="13" y="14" width="38" height="23" rx="4.500" fill="#0A0C12"/>
+  <path d="M28.500 20.500v10l8.500-5z" fill="#FFE7C7"/>
+  <path d="M10 45a4 4 0 0 1 8 0v2h28v-2a4 4 0 0 1 8 0v8a2 2 0 0 1-2 2H12a2 2 0 0 1-2-2z" fill="#0A0C12"/>
 </svg>

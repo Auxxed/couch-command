@@ -2,135 +2,139 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="theme-color" content="#0B1117">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Couch">
   <title>Couch Command</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
-  <link rel="apple-touch-icon" href="/icon.svg">
-  <link rel="stylesheet" href="/theme.css">
+  <link rel="apple-touch-icon" href="/icon-180.png">
+  <link rel="preload" href="/fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/theme.css" id="theme-css">
+  <script src="/boot.js"></script>
   <link rel="stylesheet" href="/style.css">
   <script src="/screen_proto.js" defer></script>
+  <script src="/core.js" defer></script>
+  <script src="/remote.js" defer></script>
+  <script src="/scenes.js" defer></script>
+  <script src="/games.js" defer></script>
+  <script src="/pc.js" defer></script>
+  <script src="/tools.js" defer></script>
+  <script src="/peak.js" defer></script>
+  <script src="/more.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
   <!-- Sign in -->
   <section id="login" class="screen" hidden>
     <div class="login-card">
-      <svg class="logo" viewBox="0 0 64 64" aria-hidden="true"><use href="/icon.svg#mark"/></svg>
+      <div class="login-tv" aria-hidden="true"><div class="pin-dots" id="pin-dots"><i></i><i></i><i></i><i></i></div></div>
       <h1>Couch Command</h1>
-      <p class="muted">Enter the PIN from <code>couchd.py pin</code> on the PC.</p>
-      <div class="pin-dots" id="pin-dots"><i></i><i></i><i></i><i></i></div>
+      <p class="muted" id="pin-help">Enter the 4-digit PIN. On the PC, <code>couch-command pin</code> shows it.</p>
       <p class="error" id="pin-error" role="alert"></p>
       <div class="pinpad" id="pinpad">
-        <button data-d="1">1</button><button data-d="2">2</button><button data-d="3">3</button>
-        <button data-d="4">4</button><button data-d="5">5</button><button data-d="6">6</button>
-        <button data-d="7">7</button><button data-d="8">8</button><button data-d="9">9</button>
-        <span></span><button data-d="0">0</button><button data-d="del" aria-label="Delete">⌫</button>
+        <button data-d="1">1</button><button data-d="2">2</button><button data-d="3">3</button><button data-d="4">4</button><button data-d="5">5</button><button data-d="6">6</button><button data-d="7">7</button><button data-d="8">8</button><button data-d="9">9</button>
+        <span></span><button data-d="0">0</button><button data-d="del" aria-label="Delete"><svg class="i" aria-hidden="true"><use href="/icons.svg#back"/></svg></button>
       </div>
     </div>
   </section>
 
   <!-- App -->
   <section id="app" class="screen" hidden>
-    <header class="top">
-      <span class="dot" id="status-dot"></span>
-      <span class="status-text" id="status-text">Connecting…</span>
-      <button class="gn-pill" id="gn-pill" aria-haspopup="dialog">
-        <svg viewBox="0 0 24 24"><path d="M7 8h10a5 5 0 0 1 4.8 6.4l-.6 2A3 3 0 0 1 16 17l-2-2h-4l-2 2a3 3 0 0 1-5.2-.6l-.6-2A5 5 0 0 1 7 8z"/><path d="M8 11v3M6.5 12.5h3M15.5 11.5h.01M17.5 13.5h.01"/></svg>
-        <span id="gn-label">Game Night</span>
-      </button>
-      <button class="night-btn" id="btn-goodnight" aria-label="Goodnight" aria-haspopup="dialog">
-        <svg viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></svg>
-      </button>
-      <button type="button" class="power-switch" id="power-switch" role="switch" aria-checked="false" aria-label="TV power">
-        <span class="power-thumb" aria-hidden="true">
-          <svg viewBox="0 0 24 24"><path d="M12 3v9M6.3 6.3a8 8 0 1 0 11.4 0"/></svg>
-        </span>
-      </button>
-    </header>
+    <main id="main">
 
-    <main>
       <!-- Remote -->
-      <section class="tab" id="tab-remote">
-        <div class="segmented rooms" id="rooms" aria-label="Room">
-          <button data-room="living" aria-pressed="true">Living room</button>
-          <button data-room="bedroom" aria-pressed="false">Bedroom</button>
-        </div>
-        <div class="controls">
-          <div class="segmented" id="inputs">
-            <button data-input="streamer">Streamer</button>
-            <button data-input="pc">PC</button>
-          </div>
-          <div class="segmented" id="bed-inputs" hidden>
-            <button data-bed-input="onn">onn</button>
-            <button data-bed-input="roku">Roku</button>
-          </div>
-          <div class="volume">
-            <button data-tv="down" aria-label="Volume down"><svg viewBox="0 0 24 24"><path d="M6 12h12"/></svg></button>
-            <button class="vol-read" data-tv="mute" id="vol-read" aria-label="Mute">··</button>
-            <button data-tv="up" aria-label="Volume up"><svg viewBox="0 0 24 24"><path d="M6 12h12M12 6v12"/></svg></button>
-          </div>
-        </div>
+      <section class="tab" id="tab-remote" aria-label="Remote">
+        <div class="remote-grid">
+          <div class="remote-main">
+            <header class="head">
+              <div class="rooms" id="rooms" role="group" aria-label="Room">
+                <button data-room="living" aria-pressed="true">Living room</button>
+                <button data-room="bedroom" aria-pressed="false">Bedroom</button>
+              </div>
+              <button type="button" class="power-switch" id="power-switch" role="switch" aria-checked="false" aria-label="TV power">
+                <span class="power-thumb" aria-hidden="true"><svg class="i" aria-hidden="true"><use href="/icons.svg#power"/></svg></span>
+              </button>
+            </header>
 
-        <div class="pad">
-          <button class="pad-up" data-key="up" aria-label="Up"><svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg></button>
-          <button class="pad-left" data-key="left" aria-label="Left"><svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></button>
-          <button class="pad-ok" data-key="ok">OK</button>
-          <button class="pad-right" data-key="right" aria-label="Right"><svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button>
-          <button class="pad-down" data-key="down" aria-label="Down"><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>
-        </div>
+            <!-- The TV in miniature: what's on, lit in its colour, and the answer to every press. -->
+            <div class="tvset" id="tvset">
+              <div class="tv-face" id="tv-face">
+                <img class="tv-art" id="tv-art" alt="" hidden>
+                <div class="tv-text" aria-live="polite">
+                  <p class="tv-src" id="tv-src"></p>
+                  <h1 class="tv-title" id="tv-title">Connecting…</h1>
+                  <p class="tv-sub" id="tv-sub"></p>
+                </div>
+                <div class="tv-line" id="tv-line" hidden><span></span></div>
+                <div class="tv-transport" id="tv-transport" hidden>
+                  <button data-key="previous" aria-label="Previous"><svg class="i" aria-hidden="true"><use href="/icons.svg#prev"/></svg></button>
+                  <button data-key="playpause" aria-label="Play or pause" id="tv-pp"><svg class="i" aria-hidden="true"><use href="/icons.svg#play"/></svg></button>
+                  <button data-key="next" aria-label="Next"><svg class="i" aria-hidden="true"><use href="/icons.svg#next"/></svg></button>
+                </div>
+                <div class="osd-key" id="osd-key" aria-hidden="true"></div>
+                <div class="osd-vol" id="osd-vol" aria-hidden="true">
+                  <span id="osd-vol-icon"><svg class="i" aria-hidden="true"><use href="/icons.svg#speaker"/></svg></span><div class="ticks" id="osd-ticks"></div><b id="osd-vol-n">0</b>
+                </div>
+              </div>
+              <i class="tv-led" aria-hidden="true"></i>
+            </div>
 
-        <div class="keys">
-          <button data-key="back" aria-label="Back">
-            <svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3"/></svg>
-            <span>Back</span>
-          </button>
-          <button data-key="home" aria-label="Home">
-            <svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v9h-5v-6H9v6H4z"/></svg>
-            <span>Home</span>
-          </button>
-          <button data-key="playpause" aria-label="Play or pause">
-            <svg viewBox="0 0 24 24"><path d="M6 5v14l8-7zM16 5v14M20 5v14"/></svg>
-            <span>Play</span>
-          </button>
-          <button id="btn-type" aria-label="Type on the TV" aria-expanded="false">
-            <svg viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg>
-            <span>Type</span>
-          </button>
-        </div>
+            <div class="sources">
+              <div class="seg" id="inputs" role="group" aria-label="TV input">
+                <button data-input="streamer">Streamer</button>
+                <button data-input="pc">PC</button>
+                <button id="btn-input" aria-haspopup="dialog">Inputs</button>
+              </div>
+              <div class="seg" id="tv-inputs" role="group" aria-label="TV input" hidden></div>
+              <div class="seg" id="bed-inputs" role="group" aria-label="Bedroom input" hidden>
+                <button data-bed-input="onn">onn</button>
+                <button data-bed-input="roku">Roku</button>
+              </div>
+            </div>
 
-        <form class="type" id="type-form" autocomplete="off" hidden>
-          <input id="type-text" type="text" placeholder="Type or paste a link…" maxlength="500" enterkeyhint="send">
-          <button type="submit" id="type-submit">Send</button>
-        </form>
+            <div class="deck" id="deck">
+              <div class="rocker">
+                <button data-key="back" aria-label="Back"><svg class="i" aria-hidden="true"><use href="/icons.svg#back"/></svg></button>
+                <button data-key="home" aria-label="Home"><svg class="i" aria-hidden="true"><use href="/icons.svg#home"/></svg></button>
+                <button data-key="playpause" aria-label="Play or pause"><svg class="i" aria-hidden="true"><use href="/icons.svg#playpause"/></svg></button>
+              </div>
+              <div class="pad" id="pad">
+                <button class="pad-up" data-key="up" aria-label="Up"><svg class="i" aria-hidden="true"><use href="/icons.svg#up"/></svg></button>
+                <button class="pad-right" data-key="right" aria-label="Right"><svg class="i" aria-hidden="true"><use href="/icons.svg#right"/></svg></button>
+                <button class="pad-down" data-key="down" aria-label="Down"><svg class="i" aria-hidden="true"><use href="/icons.svg#down"/></svg></button>
+                <button class="pad-left" data-key="left" aria-label="Left"><svg class="i" aria-hidden="true"><use href="/icons.svg#left"/></svg></button>
+                <button class="pad-ok" data-key="ok" aria-label="OK">OK</button>
+              </div>
+              <div class="swipe" id="swipe" role="application" aria-label="Swipe pad: swipe to move, tap for OK, hold for options" hidden>
+                <span>Swipe to move<br>Tap for OK, hold for options</span>
+              </div>
+              <div class="rocker">
+                <button data-tv="up" aria-label="Volume up"><svg class="i" aria-hidden="true"><use href="/icons.svg#plus"/></svg></button>
+                <button data-tv="mute" class="vol-read" id="vol-read" aria-label="Mute"><svg class="i" aria-hidden="true"><use href="/icons.svg#speaker"/></svg></button>
+                <button data-tv="down" aria-label="Volume down"><svg class="i" aria-hidden="true"><use href="/icons.svg#minus"/></svg></button>
+              </div>
+            </div>
 
-        <!-- Now Playing (living room Streamer or bedroom onn) -->
-        <div class="np" id="now-playing" hidden>
-          <div class="np-info">
-            <small id="np-app"></small>
-            <b id="np-title"></b>
-            <span id="np-artist" hidden></span>
+            <div class="softkeys">
+              <button id="btn-type" aria-expanded="false" aria-controls="type-form"><svg class="i" aria-hidden="true"><use href="/icons.svg#keyboard"/></svg><span>Type</span></button>
+              <button id="btn-swipe" aria-pressed="false"><svg class="i" aria-hidden="true"><use href="/icons.svg#swipe"/></svg><span>Swipe</span></button>
+              <button id="btn-tv-controls" aria-haspopup="dialog"><svg class="i" aria-hidden="true"><use href="/icons.svg#sliders"/></svg><span>Picture</span></button>
+              <button id="btn-tv-settings" data-key="settings"><svg class="i" aria-hidden="true"><use href="/icons.svg#gear"/></svg><span>Settings</span></button>
+            </div>
+
+            <form class="field" id="type-form" autocomplete="off" hidden>
+              <input id="type-text" type="text" placeholder="Type, or paste a link" maxlength="500" enterkeyhint="send" aria-label="Text for the TV">
+              <button type="submit" id="type-submit">Send</button>
+            </form>
           </div>
-          <div class="np-controls">
-            <button data-key="previous" aria-label="Previous"><svg viewBox="0 0 24 24"><path d="M19 20L9 12l10-8v16zM5 19V5"/></svg></button>
-            <button data-key="playpause" aria-label="Play or pause"><svg viewBox="0 0 24 24"><path d="M6 5v14l8-7zM16 5v14M20 5v14"/></svg></button>
-            <button data-key="next" aria-label="Next"><svg viewBox="0 0 24 24"><path d="M5 4l10 8-10 8V4zM19 5v14"/></svg></button>
-          </div>
-        </div>
 
-        <div class="apps-head">
-          <h3 id="apps-title">Streamer apps</h3>
-          <div class="apps-actions">
-            <button class="chip" id="btn-tv-controls" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></svg>TV</button>
-          </div>
-        </div>
-        <div class="apps" id="apps"></div>
-
-        <!-- Puffco Peak through QuickPuff: shows only while QuickPuff runs. No heat button, by design. -->
+          <div class="remote-side">
+            <h2 class="sec" id="apps-title">Apps</h2>
+            <div class="apps" id="apps"></div>
         <section class="peak" id="peak" hidden>
           <h3 id="peak-title">Peak</h3>
           <div class="peak-card" id="peak-card">
@@ -217,28 +221,46 @@
             </div>
           </div>
         </section>
+          </div>
+        </div>
+
+        <!-- No TV set up yet -->
+        <div class="setup" id="tv-setup" hidden>
+          <div class="tvset off"><div class="tv-face"><div class="tv-text"><p class="tv-src">No signal</p><h1 class="tv-title">Which TV is it?</h1></div></div><i class="tv-led"></i></div>
+          <p>Couch Command can drive a Roku, an Android TV, Google TV or Fire TV box, or an LG with the TV Remote plugin.</p>
+          <button class="primary" id="btn-setup-tv">Connect a TV</button>
+          <button class="quiet" id="btn-no-tv">I only want the PC</button>
+        </div>
+      </section>
+
+      <!-- Scenes -->
+      <section class="tab" id="tab-scenes" aria-label="Scenes" hidden>
+        <header class="head"><h1 class="title">Scenes</h1><button class="round" id="btn-scene-new" aria-label="New scene"><svg class="i" aria-hidden="true"><use href="/icons.svg#plus"/></svg></button></header>
+        <div class="timers" id="timers"></div>
+        <div class="features" id="features"></div>
+        <div class="scenes" id="scenes"></div>
       </section>
 
       <!-- Games -->
-      <section class="tab" id="tab-games" hidden>
-        <div class="games-bar">
-          <input class="search" id="search" type="search" placeholder="Search games" autocomplete="off">
-          <button class="games-refresh" id="btn-games-refresh" aria-label="Refresh games">
-            <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
-          </button>
-        </div>
-        <div class="game-filters" id="game-filters" role="group" aria-label="Filter games">
-          <button class="active" data-filter="all">All</button>
-          <button data-filter="Steam">Steam</button>
-          <button data-filter="Steam shortcut">Shortcuts</button>
-          <button data-filter="Lutris">Lutris</button>
-          <button data-filter="Emulators">Emulators</button>
-        </div>
+      <section class="tab" id="tab-games" aria-label="Games" hidden>
+        <header class="head">
+          <h1 class="title">Games</h1>
+          <button class="round" id="btn-shuffle" aria-label="Pick a game for me"><svg class="i" aria-hidden="true"><use href="/icons.svg#shuffle"/></svg></button>
+          <button class="round" id="btn-games-refresh" aria-label="Look for new games"><svg class="i" aria-hidden="true"><use href="/icons.svg#refresh"/></svg></button>
+        </header>
+        <div class="hero" id="hero" hidden></div>
+        <div class="find"><label class="search-box"><svg class="i" aria-hidden="true"><use href="/icons.svg#search"/></svg><input id="search" type="search" placeholder="Search" autocomplete="off" aria-label="Search games"></label>
+          <label class="pick"><select id="game-sort" aria-label="Sort games"><option value="recent">Recent</option><option value="name">A to Z</option><option value="time">Most played</option></select></label></div>
+        <div class="chips" id="game-filters" role="group" aria-label="Show"></div>
         <div class="games" id="games"></div>
       </section>
 
-      <!-- PC: native-feel live screen viewer, touchpad and keyboard -->
-      <section class="tab pc-tab" id="tab-pc" hidden>
+      <!-- PC -->
+      <section class="tab pc-tab" id="tab-pc" aria-label="PC" hidden>
+        <div class="seg pc-seg" id="pc-seg" role="group" aria-label="PC controls">
+          <button data-view="screen">Screen</button><button data-view="sound">Sound</button><button data-view="tools">Tools</button>
+        </div>
+        <div class="pc-view" id="pc-view-screen">
         <div class="pc-bar" id="pc-bar">
           <div class="pc-bar-left">
             <span class="pc-live-dot" id="pc-live-dot" aria-hidden="true"></span>
@@ -335,211 +357,237 @@
             </button>
           </form>
         </div>
-      </section>
+        </div>
 
-      <!-- Agents: Claude & Gemini Remote Control on the PC, and usage from the Agents bar plugin -->
-      <section class="tab" id="tab-agents" hidden>
-        <h3 class="first-h">Remote control</h3>
-        <div class="agent-card">
-          <div class="agent-row" id="claude-row">
-            <button class="toggle agent-toggle" id="claude-toggle" aria-pressed="false">
-              <span class="agent-lead">
-                <span class="agent-dot" id="claude-dot" aria-hidden="true"></span>
-                <span><b>Claude</b><small id="claude-sub">Off</small></span>
-              </span>
-              <i></i>
-            </button>
-            <a class="agent-open" id="claude-open" target="_blank" rel="noopener" hidden>
-              <span>Open in Claude</span>
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17L17 7M9 7h8v8"/></svg>
-            </a>
-          </div>
-          <div class="agent-row" id="gemini-row">
-            <button class="toggle agent-toggle" id="gemini-toggle" aria-pressed="false">
-              <span class="agent-lead">
-                <span class="agent-dot" id="gemini-dot" aria-hidden="true"></span>
-                <span><b>Gemini</b><small id="gemini-sub">Off</small></span>
-              </span>
-              <i></i>
-            </button>
-            <a class="agent-open" id="gemini-open" target="_blank" rel="noopener" hidden>
-              <span>Open in Antigravity</span>
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17L17 7M9 7h8v8"/></svg>
-            </a>
+        <div class="pc-view scroll" id="pc-view-sound" hidden>
+          <div class="player" id="player"></div>
+          <div class="players" id="players"></div>
+          <div id="mixer" hidden>
+            <h2 class="sec">Volume</h2>
+            <div class="vol-row">
+              <button class="round" id="pc-mute" aria-pressed="false" aria-label="Mute the PC"><svg class="i" aria-hidden="true"><use href="/icons.svg#speaker"/></svg></button>
+              <div class="fader"><input type="range" id="pc-vol" min="0" max="100" step="1" value="0" aria-label="PC volume"><output id="pc-vol-read">0</output></div>
+            </div>
+            <h2 class="sec">Playing through</h2>
+            <div class="rows" id="outputs"></div>
+            <div id="app-mix-box"><h2 class="sec">Each app</h2><div class="app-mix" id="app-mix"></div></div>
+            <button class="toggle" id="pc-mic" aria-pressed="true"><span><b>Microphone</b><small id="pc-mic-name"></small></span><i></i></button>
           </div>
         </div>
-        <p class="muted agent-note" id="agent-note">Sessions run on your PC while it's awake.</p>
 
-        <h3>Usage</h3>
-        <div class="usage-list" id="agent-usage"><p class="muted">Loading…</p></div>
+        <div class="pc-view scroll" id="pc-view-tools" hidden>
+          <div class="vitals" id="vitals"></div>
+          <div id="send-box">
+            <h2 class="sec">Send to the PC</h2>
+            <form class="field" id="send-form" autocomplete="off">
+              <input id="send-text" type="text" placeholder="A link to open, or text to copy" maxlength="8000" enterkeyhint="send" autocapitalize="off" aria-label="Link or text for the PC">
+              <button type="submit" id="send-submit">Send</button>
+            </form>
+            <div class="softkeys two">
+              <label class="key-label" tabindex="0" role="button" id="file-label"><svg class="i" aria-hidden="true"><use href="/icons.svg#file"/></svg><span id="file-text">Photos and files</span><input type="file" id="send-file" multiple tabindex="-1"></label>
+              <button id="btn-clip"><svg class="i" aria-hidden="true"><use href="/icons.svg#copy"/></svg><span>Get PC clipboard</span></button>
+            </div>
+            <div class="upload" id="upload" hidden><span id="upload-name"></span><div class="bar"><i id="upload-fill"></i></div></div>
+          </div>
+          <h2 class="sec">Open on the PC</h2>
+          <label class="search-box"><svg class="i" aria-hidden="true"><use href="/icons.svg#search"/></svg><input id="pcapp-search" type="search" placeholder="Search apps" autocomplete="off" aria-label="Search PC apps"></label>
+          <div class="pcapps" id="pcapps"></div>
+          <h2 class="sec">Power</h2>
+          <div class="power-row" id="power-row">
+            <button data-power="lock"><svg class="i" aria-hidden="true"><use href="/icons.svg#lock"/></svg><span>Lock</span></button>
+            <button data-power="sleep" data-hold><svg class="i" aria-hidden="true"><use href="/icons.svg#moon"/></svg><span>Sleep</span></button>
+            <button data-power="restart" data-hold><svg class="i" aria-hidden="true"><use href="/icons.svg#restart"/></svg><span>Restart</span></button>
+            <button data-power="off" data-hold><svg class="i" aria-hidden="true"><use href="/icons.svg#power"/></svg><span>Shut down</span></button>
+          </div>
+          <p class="hint">Hold Sleep, Restart or Shut down to confirm. After any of them, sign in at the PC itself.</p>
+        </div>
+      </section>
 
-        <div class="foot-actions">
-          <button class="link" id="btn-logout">Sign out</button>
+      <!-- More -->
+      <section class="tab" id="tab-more" aria-label="More" hidden>
+        <header class="head"><h1 class="title">More</h1></header>
+        <div class="more-grid">
+          <div id="agents-box" hidden>
+            <h2 class="sec">Agents</h2>
+            <div class="rows">
+              <button class="toggle" id="claude-toggle" aria-pressed="false" hidden><span><b>Claude</b><small id="claude-sub">Off</small></span><i></i></button>
+              <a class="open-link" id="claude-open" target="_blank" rel="noopener" hidden>Open in Claude <svg class="i" aria-hidden="true"><use href="/icons.svg#out"/></svg></a>
+              <button class="toggle" id="gemini-toggle" aria-pressed="false" hidden><span><b>Gemini</b><small id="gemini-sub">Off</small></span><i></i></button>
+              <a class="open-link" id="gemini-open" target="_blank" rel="noopener" hidden>Open in Antigravity <svg class="i" aria-hidden="true"><use href="/icons.svg#out"/></svg></a>
+            </div>
+            <p class="hint">Sessions you start from the phone run on this PC while it's awake.</p>
+            <div class="usage" id="agent-usage"></div>
+          </div>
+          <div>
+            <h2 class="sec">This phone</h2>
+            <div class="looks" id="looks" role="group" aria-label="Look"></div>
+            <div class="rows">
+              <button class="toggle" id="pref-haptics" aria-pressed="true"><span><b>Tap feedback</b><small>A small tick when you press</small></span><i></i></button>
+              <button class="toggle" id="pref-swipe" aria-pressed="false"><span><b>Swipe pad</b><small>Instead of the arrow ring</small></span><i></i></button>
+            </div>
+            <h2 class="sec">This home</h2>
+            <div class="rows">
+              <button class="row" id="btn-home-setup"><svg class="i" aria-hidden="true"><use href="/icons.svg#tv"/></svg><span><b>TV and rooms</b><small id="home-sub"></small></span><svg class="i" data-end="" aria-hidden="true"><use href="/icons.svg#right"/></svg></button>
+              <button class="row" id="btn-devices"><svg class="i" aria-hidden="true"><use href="/icons.svg#phone"/></svg><span><b>Phones</b><small>Add one with a QR code, or sign one out</small></span><svg class="i" data-end="" aria-hidden="true"><use href="/icons.svg#right"/></svg></button>
+            </div>
+            <p class="hint about" id="about"></p>
+            <button class="quiet" id="btn-logout">Sign out of this phone</button>
+          </div>
         </div>
       </section>
     </main>
 
-    <nav class="tabs">
-      <button class="active" data-tab="remote">
-        <svg viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="3"/><circle cx="12" cy="8" r="2"/><path d="M10 14h4M10 17h4"/></svg>
-        Remote
-      </button>
-      <button data-tab="games">
-        <svg viewBox="0 0 24 24"><path d="M7 8h10a5 5 0 0 1 4.8 6.4l-.6 2A3 3 0 0 1 16 17l-2-2h-4l-2 2a3 3 0 0 1-5.2-.6l-.6-2A5 5 0 0 1 7 8z"/><path d="M8 11v3M6.5 12.5h3"/></svg>
-        Games
-      </button>
-      <button data-tab="pc">
-        <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M3 12h18M12 12v4M8 20h8"/></svg>
-        PC
-      </button>
-      <button data-tab="agents">
-        <svg viewBox="0 0 24 24"><path d="M12 3v18M4.2 7.5l15.6 9M4.2 16.5l15.6-9"/></svg>
-        Agents
-      </button>
+    <!-- What's live right now, on every tab -->
+    <div class="nowbar" id="nowbar" hidden></div>
+
+    <nav class="tabs" id="tabs" aria-label="Sections">
+      <button data-tab="remote"><svg class="i" aria-hidden="true"><use href="/icons.svg#remote"/></svg><span>Remote</span></button>
+      <button data-tab="scenes"><svg class="i" aria-hidden="true"><use href="/icons.svg#scenes"/></svg><span>Scenes</span></button>
+      <button data-tab="games"><svg class="i" aria-hidden="true"><use href="/icons.svg#game"/></svg><span>Games</span></button>
+      <button data-tab="pc"><svg class="i" aria-hidden="true"><use href="/icons.svg#pc"/></svg><span>PC</span></button>
+      <button data-tab="more"><svg class="i" aria-hidden="true"><use href="/icons.svg#more"/></svg><span>More</span></button>
     </nav>
+
+    <div class="away" id="away" hidden>
+      <div class="tvset off"><div class="tv-face"><div class="tv-text"><p class="tv-src">No signal</p><h1 class="tv-title" id="away-title">Can't reach the PC</h1></div></div><i class="tv-led"></i></div>
+      <p>It may be asleep, or this phone may be on another network. This screen comes back by itself.</p>
+      <button class="primary" id="btn-retry">Try now</button>
+    </div>
   </section>
 
-  <!-- Game Night sheet -->
-  <div class="sheet-backdrop" id="gn-sheet" hidden>
-    <div class="sheet gn" role="dialog" aria-modal="true" aria-labelledby="scene-title">
-      <div class="gn-hero">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 8h10a5 5 0 0 1 4.8 6.4l-.6 2A3 3 0 0 1 16 17l-2-2h-4l-2 2a3 3 0 0 1-5.2-.6l-.6-2A5 5 0 0 1 7 8z"/><path d="M8 11v3M6.5 12.5h3M15.5 11.5h.01M17.5 13.5h.01"/></svg>
-        <div>
-          <h2 id="scene-title">Game Night</h2>
-          <p class="muted" id="scene-sub">Wakes the TV and streams Big Picture from the PC to the Streamer.</p>
-        </div>
-      </div>
+  <!-- Sheets -->
+  <div class="scrim" id="gn-sheet" hidden>
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="scene-title">
+      <h2 id="scene-title">Game Night</h2>
+      <p class="muted" id="scene-sub"></p>
       <div class="progress" id="progress" hidden><span></span></div>
-      <div class="segmented gn-apps" id="gn-apps" aria-label="Stream app" hidden></div>
+      <div class="seg" id="gn-rooms" role="group" aria-label="Room" hidden></div>
+      <div class="seg" id="gn-apps" role="group" aria-label="What to stream" hidden></div>
       <button class="primary" id="btn-night">Start Game Night</button>
-      <button class="ghost" id="btn-party">Party Night · Last Call<small class="muted"> phones join at :8790</small></button>
-      <button class="toggle" id="tg-couch" aria-pressed="false" hidden>
-        <span><b>PC on TV</b><small>Over the HDMI cable · Ctrl+Super+Alt+T</small></span><i></i>
-      </button>
-      <div class="sheet-row" id="gn-end-row" hidden>
+      <button class="toggle" id="tg-couch" aria-pressed="false" hidden><span><b>PC on the TV</b><small>Over the HDMI cable</small></span><i></i></button>
+      <div class="pair-row" id="gn-end-row" hidden>
         <button class="ghost" id="btn-desk">Back to desk</button>
-        <button class="ghost danger" id="btn-desk-off">End &amp; TV off</button>
+        <button class="ghost" id="btn-desk-off">End, TV off too</button>
       </div>
-      <button class="link" id="gn-close">Close</button>
+      <button class="ghost" id="btn-party" hidden>Party Night · Last Call</button>
     </div>
   </div>
 
-  <!-- TV quick controls sheet (living room LG TV) -->
-  <div class="sheet-backdrop" id="tv-sheet" hidden>
-    <div class="sheet tv-sheet" role="dialog" aria-modal="true" aria-labelledby="tv-sheet-title">
-      <h2 id="tv-sheet-title">TV &amp; remote</h2>
-      <div class="tv-quick">
-        <button class="ghost" id="btn-input" aria-haspopup="dialog">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4M3 12h11M10 8l4 4-4 4"/></svg>
-          <span>Inputs</span>
-        </button>
-        <button class="ghost" id="btn-findremote">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9M10.3 21a1.9 1.9 0 0 0 3.4 0"/></svg>
-          <span>Find remote</span>
-        </button>
-        <button class="ghost" data-key="settings">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/></svg>
-          <span>Settings</span>
-        </button>
+  <div class="scrim" id="tv-sheet" hidden>
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="tv-sheet-title">
+      <h2 id="tv-sheet-title">Picture and sound</h2>
+      <div data-needs="volumeSet"><label class="lab" for="tv-vol">Volume</label><div class="fader"><input type="range" id="tv-vol" min="0" max="100" step="1" value="0"><output id="tv-vol-read">0</output></div></div>
+      <div data-needs="backlight"><label class="lab" for="tv-back">Backlight</label><div class="fader"><input type="range" id="tv-back" min="0" max="100" step="5" value="100"><output id="tv-back-read">0</output></div></div>
+      <div data-needs="picture"><p class="lab">Picture</p>
+        <div class="chips wrap" id="tv-pic-chips"><button data-pic="filmMaker">Filmmaker</button><button data-pic="game">Game</button><button data-pic="cinema">Cinema</button><button data-pic="normal">Standard</button><button data-pic="vivid">Vivid</button></div></div>
+      <div data-needs="sound"><p class="lab">Sound</p>
+        <div class="chips wrap" id="tv-sound-chips"><button data-sound="aiSoundPlus">AI Sound</button><button data-sound="movie">Cinema</button><button data-sound="news">Voice</button><button data-sound="music">Music</button><button data-sound="game">Game</button><button data-sound="standard">Standard</button></div></div>
+      <div data-needs="sleep"><p class="lab">Turn the TV off in <span id="tv-sleep-note"></span></p>
+        <div class="chips wrap" id="tv-sleep-chips"><button data-sleep="0">Never</button><button data-sleep="15">15 min</button><button data-sleep="30">30 min</button><button data-sleep="60">1 hour</button><button data-sleep="90">1½ hours</button></div></div>
+      <div class="pair-row">
+        <button class="ghost" id="tv-screen-btn" data-needs="screenOff"><svg class="i" aria-hidden="true"><use href="/icons.svg#screenoff"/></svg>Screen off, sound on</button>
+        <button class="ghost" id="btn-findremote" data-needs="findRemote"><svg class="i" aria-hidden="true"><use href="/icons.svg#bell"/></svg>Find the remote</button>
       </div>
-      <div class="lt-slider">
-        <label for="tv-vol">Volume</label><span id="tv-vol-read">—</span>
-        <input type="range" id="tv-vol" min="0" max="100" step="1" value="0">
-      </div>
-      <div class="lt-slider">
-        <label for="tv-back">Backlight</label><span id="tv-back-read">—</span>
-        <input type="range" id="tv-back" min="0" max="100" step="5" value="100">
-      </div>
-      <button class="ghost" id="tv-screen-btn">Screen off (audio only)</button>
-      <div class="tv-group">
-        <div class="tv-group-head"><h4>Sleep timer</h4><small class="muted" id="tv-sleep-note"></small></div>
-        <div class="chip-grid" id="tv-sleep-chips">
-          <button data-sleep="0">Off</button>
-          <button data-sleep="15">15m</button>
-          <button data-sleep="30">30m</button>
-          <button data-sleep="60">60m</button>
-          <button data-sleep="90">90m</button>
-        </div>
-      </div>
-      <div class="tv-group">
-        <h4>Picture mode</h4>
-        <div class="chip-grid" id="tv-pic-chips">
-          <button data-pic="filmMaker">Filmmaker</button>
-          <button data-pic="game">Game</button>
-          <button data-pic="cinema">Cinema</button>
-          <button data-pic="normal">Standard</button>
-        </div>
-      </div>
-      <div class="tv-group">
-        <h4>Sound mode</h4>
-        <div class="chip-grid" id="tv-sound-chips">
-          <button data-sound="aiSoundPlus">AI Sound</button>
-          <button data-sound="movie">Cinema</button>
-          <button data-sound="news">Voice</button>
-          <button data-sound="music">Music</button>
-          <button data-sound="game">Game</button>
-          <button data-sound="standard">Standard</button>
-        </div>
-      </div>
-      <button class="link" id="tv-close">Close</button>
     </div>
   </div>
 
-  <!-- Goodnight sheet: turns off what's ticked; the choices stay on this phone -->
-  <div class="sheet-backdrop" id="night-sheet" hidden>
+  <div class="scrim" id="night-sheet" hidden>
     <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="night-title">
       <h2 id="night-title">Goodnight</h2>
       <p class="muted">Turns off what's ticked. Anything already off is left alone.</p>
-      <button class="toggle" data-night="living" aria-pressed="true">
-        <span><b>Living room TV</b><small>Ends Game Night, sound back to the desk</small></span><i></i>
-      </button>
-      <button class="toggle" data-night="bedroom" aria-pressed="true" hidden>
-        <span><b>Bedroom TV</b><small>Ends a bedroom stream, sleeps the onn</small></span><i></i>
-      </button>
-      <button class="toggle" data-night="peak" aria-pressed="true" hidden>
-        <span><b>Peak</b><small>Stops heating, lantern off</small></span><i></i>
-      </button>
-      <button class="toggle" data-night="lights" aria-pressed="true" hidden>
-        <span><b>Desk lights</b><small>RGB off</small></span><i></i>
-      </button>
-      <button class="toggle" data-night="sleep" aria-pressed="false">
-        <span><b>Sleep the PC</b><small>Wake it with a Wake-on-LAN app</small></span><i></i>
-      </button>
+      <div class="rows">
+        <button class="toggle" data-night="living" aria-pressed="true"><span><b id="night-living">Living room TV</b><small>Ends Game Night, sound back to the desk</small></span><i></i></button>
+        <button class="toggle" data-night="bedroom" aria-pressed="true" hidden><span><b id="night-bedroom">Bedroom TV</b><small>Ends a stream there too</small></span><i></i></button>
+        <button class="toggle" data-night="peak" aria-pressed="true" hidden><span><b>Peak</b><small>Stops heating, lantern off</small></span><i></i></button>
+        <button class="toggle" data-night="lights" aria-pressed="true" hidden><span><b>Desk lights</b><small>All off</small></span><i></i></button>
+        <button class="toggle" data-night="sleep" aria-pressed="false"><span><b>Sleep the PC</b><small>Sign in at the PC when it wakes</small></span><i></i></button>
+      </div>
+      <p class="lab">When</p>
+      <div class="chips wrap" id="night-when"></div>
       <button class="primary" id="btn-night-go">Goodnight</button>
-      <button class="link" id="night-close">Close</button>
     </div>
   </div>
 
-  <!-- Input sheet: every input the TV lists; a tap just switches to it -->
-  <div class="sheet-backdrop" id="input-sheet" hidden>
+  <div class="scrim" id="input-sheet" hidden>
     <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="input-title">
-      <h2 id="input-title">TV input</h2>
-      <div class="input-list" id="input-list"></div>
-      <button class="link" id="input-close">Close</button>
+      <h2 id="input-title">TV inputs</h2>
+      <div class="rows" id="input-list"></div>
     </div>
   </div>
 
-  <!-- Game sheet -->
-  <div class="sheet-backdrop" id="sheet" hidden>
+  <div class="scrim" id="game-sheet" hidden>
     <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
-      <div class="sheet-art" id="sheet-art"></div>
-      <h2 id="sheet-title"></h2>
-      <p class="muted" id="sheet-source"></p>
-      <button class="primary" id="sheet-tv">Play on Living Room TV</button>
-      <button class="ghost" id="sheet-bedroom">Play in Bedroom</button>
-      <button class="ghost" id="sheet-desk">Play at the desk</button>
-      <button class="link" id="sheet-cancel">Cancel</button>
+      <div class="game-head"><div id="sheet-art"></div><div><h2 id="sheet-title"></h2><p class="muted" id="sheet-source"></p>
+        <button class="fav" id="sheet-fav" aria-pressed="false"><svg class="i" aria-hidden="true"><use href="/icons.svg#star"/></svg><span>Favorite</span></button></div></div>
+      <p class="lab">Play it</p>
+      <div class="rows" id="sheet-where"></div>
+      <button class="ghost" id="btn-another" hidden><svg class="i" aria-hidden="true"><use href="/icons.svg#shuffle"/></svg>Pick another</button>
     </div>
   </div>
 
-  <!-- Shared link sheet (from phone Share menu) -->
-  <div class="sheet-backdrop" id="share-sheet" hidden>
+  <div class="scrim" id="share-sheet" hidden>
     <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="share-title">
-      <h2 id="share-title">Open link on TV</h2>
+      <h2 id="share-title">Open this link</h2>
       <p class="muted share-url" id="share-url"></p>
-      <button class="primary" id="share-living">Living room Streamer</button>
-      <button class="ghost" id="share-bedroom">Bedroom onn</button>
-      <button class="link" id="share-cancel">Cancel</button>
+      <div class="rows" id="share-where"></div>
+    </div>
+  </div>
+
+  <div class="scrim" id="scene-sheet" hidden>
+    <div class="sheet tall" role="dialog" aria-modal="true" aria-labelledby="scene-edit-title">
+      <h2 id="scene-edit-title">New scene</h2>
+      <input class="text" id="scene-name" maxlength="32" placeholder="Name, like Movie night" aria-label="Scene name" autocomplete="off">
+      <div class="icon-pick" id="scene-icons" role="group" aria-label="Icon"></div>
+      <div class="color-pick" id="scene-colors" role="group" aria-label="Color"></div>
+      <p class="lab">What it does, in order</p>
+      <ol class="steps" id="scene-steps"></ol>
+      <button class="ghost" id="btn-step-add"><svg class="i" aria-hidden="true"><use href="/icons.svg#plus"/></svg>Add a step</button>
+      <button class="primary" id="btn-scene-save">Save scene</button>
+      <div id="scene-later" hidden><p class="lab">Run it later, in</p><div class="chips wrap" id="scene-when"></div></div>
+      <button class="quiet danger" id="btn-scene-delete" data-hold hidden>Hold to delete</button>
+    </div>
+  </div>
+
+  <div class="scrim" id="step-sheet" hidden>
+    <div class="sheet tall" role="dialog" aria-modal="true" aria-labelledby="step-title">
+      <h2 id="step-title">Add a step</h2>
+      <div id="step-body"></div>
+    </div>
+  </div>
+
+  <div class="scrim" id="home-sheet" hidden>
+    <div class="sheet tall" role="dialog" aria-modal="true" aria-labelledby="home-title">
+      <h2 id="home-title">TV and rooms</h2>
+      <label class="lab" for="name-living">Main room</label><input class="text" id="name-living" maxlength="24" autocomplete="off">
+      <div id="name-bedroom-box"><label class="lab" for="name-bedroom">Second room</label><input class="text" id="name-bedroom" maxlength="24" autocomplete="off"></div>
+      <p class="lab">The TV in the main room</p>
+      <div class="rows" id="tv-kinds" role="radiogroup" aria-label="TV type"></div>
+      <div id="tv-host-box" hidden>
+        <label class="lab" for="tv-host">Its address on your Wi-Fi</label>
+        <input class="text" id="tv-host" inputmode="decimal" placeholder="192.168.1.20" autocomplete="off">
+        <p class="hint" id="tv-host-hint"></p>
+        <button class="ghost" id="btn-tv-find"><svg class="i" aria-hidden="true"><use href="/icons.svg#search"/></svg>Look for Rokus</button>
+        <div class="rows" id="tv-found"></div>
+      </div>
+      <button class="primary" id="btn-home-save">Save</button>
+    </div>
+  </div>
+
+  <div class="scrim" id="devices-sheet" hidden>
+    <div class="sheet tall" role="dialog" aria-modal="true" aria-labelledby="devices-title">
+      <h2 id="devices-title">Phones</h2>
+      <div class="qr" id="qr" hidden><div id="qr-code"></div><p id="qr-text"></p></div>
+      <button class="primary" id="btn-pair">Add a phone</button>
+      <p class="lab">Signed in</p>
+      <div class="rows" id="devices"></div>
+    </div>
+  </div>
+
+  <div class="scrim" id="clip-sheet" hidden>
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="clip-title">
+      <h2 id="clip-title">On the PC's clipboard</h2>
+      <textarea class="text" id="clip-text" rows="6" readonly aria-label="PC clipboard"></textarea>
+      <button class="primary" id="btn-clip-copy">Copy to this phone</button>
     </div>
   </div>
 
