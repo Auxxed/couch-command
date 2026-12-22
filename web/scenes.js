@@ -28,13 +28,14 @@ function renderGameNight() {
 
   $("#gn-rooms").hidden = !both || running;
   if (both) {
-    $("#gn-rooms").replaceChildren(...["living", "bedroom"].map((r) => btn("", roomName(r), () => { buzz(); gnRoom = r; loadNight(); renderGameNight(); })));
+    redraw($("#gn-rooms"), ["living", "bedroom"].map(roomName), () => ["living", "bedroom"].map((r) =>
+      btn("", roomName(r), () => { buzz(); gnRoom = r; loadNight(); renderGameNight(); })));
     press($$("#gn-rooms button"), (b) => b.textContent === roomName(gnRoom));
   }
   const apps = src.streamApps || [];
   if (!apps.includes(streamApp)) streamApp = apps[0] || "";
   $("#gn-apps").hidden = !streamed || apps.length < 2 || running;
-  $("#gn-apps").replaceChildren(...apps.map((name) => btn("", name, () => { buzz(); streamApp = name; renderGameNight(); })));
+  redraw($("#gn-apps"), apps, () => apps.map((name) => btn("", name, () => { buzz(); streamApp = name; renderGameNight(); })));
   press($$("#gn-apps button"), (b) => b.textContent === streamApp);
 
   $("#progress").hidden = !running;
@@ -189,23 +190,22 @@ const IDEAS = [
 
 function drawScenes() {
   const job = (now && now.job) || {};
-  const box = $("#scenes");
-  const tiles = scenes.map((s) => {
-    const running = job.running && job.name === s.name;
-    const wrap = el("div", `scene${running ? " running" : ""}`);
-    wrap.style.setProperty("--c", `var(--hue-${s.color})`);
-    const go = btn("scene-go", null, () => runScene(s));
-    go.disabled = !!job.running;
-    const text = el("span");
-    text.append(el("b", "", s.name), el("small", "", running ? `${job.step}…` : s.steps.length === 1 ? describe(s.steps[0]) : `${s.steps.length} steps`));
-    go.append(icon(s.icon), text);
-    const edit = btn("scene-edit", icon("dots"), () => openEditor(s));
-    edit.setAttribute("aria-label", `Change ${s.name}`);
-    wrap.append(go, edit);
-    return wrap;
-  });
-  if (!scenes.length) {
-    const ideas = IDEAS.filter((i) => i.need());
+  const ideas = scenes.length ? [] : IDEAS.filter((i) => i.need());
+  redraw($("#scenes"), [scenes, ideas.map((i) => [i.name, i.steps()]), job.running ? [job.name, job.step] : null, caps && caps.names], () => {
+    const tiles = scenes.map((s) => {
+      const running = job.running && job.name === s.name;
+      const wrap = el("div", `scene${running ? " running" : ""}`);
+      wrap.style.setProperty("--c", `var(--hue-${s.color})`);
+      const go = btn("scene-go", null, () => runScene(s));
+      go.disabled = !!job.running;
+      const text = el("span");
+      text.append(el("b", "", s.name), el("small", "", running ? `${job.step}…` : s.steps.length === 1 ? describe(s.steps[0]) : `${s.steps.length} steps`));
+      go.append(icon(s.icon), text);
+      const edit = btn("scene-edit", icon("dots"), () => openEditor(s));
+      edit.setAttribute("aria-label", `Change ${s.name}`);
+      wrap.append(go, edit);
+      return wrap;
+    });
     if (ideas.length) tiles.push(el("p", "ideas-head", "Make your own. Start from one of these, or tap + for a blank one."));
     for (const i of ideas) {
       const b = btn("scene idea", null, () => openEditor({ name: i.name, icon: i.icon, color: i.color, steps: i.steps() }));
@@ -215,12 +215,12 @@ function drawScenes() {
       b.append(icon(i.icon), text);
       tiles.push(b);
     }
-  }
-  box.replaceChildren(...tiles);
+    return tiles;
+  });
 }
 
 function drawTimers() {
-  $("#timers").replaceChildren(...timers.map((t) => {
+  redraw($("#timers"), timers.map((t) => [t.id, t.name, untilTime(t.at)]), () => timers.map((t) => {
     const r = el("div", "timer");
     const text = el("span");
     text.append(el("b", "", t.name), el("small", "", untilTime(t.at)));

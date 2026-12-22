@@ -61,6 +61,15 @@ function press(btns, isOn) {
   }
 }
 
+// Redraws a list only when what it shows has changed. A button that a poll replaces between the finger
+// landing and lifting never gets the click. `shows` holds everything the buttons say or act on.
+function redraw(box, shows, build) {
+  const key = JSON.stringify(shows);
+  if (box.dataset.shows === key) return;
+  box.dataset.shows = key;
+  box.replaceChildren(...build());
+}
+
 // --- what this phone remembers -------------------------------------------------
 
 function recall(key, fallback) {

@@ -72,7 +72,7 @@ function drawPlayer() {
     playerKey = "";
     box.className = "player empty";
     box.replaceChildren(icon("music"), el("p", "", "Nothing is playing on the PC. Start something and its controls show up here."));
-    $("#players").replaceChildren();
+    redraw($("#players"), [], () => []);
     if (tab === "pc") setGlow("");
     return;
   }
@@ -124,8 +124,10 @@ function drawPlayer() {
   if (art) artColor(art).then((c) => { if (tab === "pc" && pcView === "sound") setGlow(c); });
   else if (tab === "pc") setGlow(appColor(p.app));
 
-  $("#players").replaceChildren(...players.filter((x) => x !== p).map((x) => row({ ic: x.status === "playing" ? "play" : "pause",
-    name: x.title || x.app, sub: x.app, click: () => { buzz(); playerId = x.id; drawPlayer(); } })));
+  const others = players.filter((x) => x !== p);
+  redraw($("#players"), others.map((x) => [x.id, x.status, x.title, x.app]), () => others.map((x) => row({
+    ic: x.status === "playing" ? "play" : "pause", name: x.title || x.app, sub: x.app,
+    click: () => { buzz(); playerId = x.id; drawPlayer(); } })));
 }
 
 function drawSeek() {
@@ -174,11 +176,11 @@ function drawSound() {
   pcVol.set(sound.volume);
   $("#pc-mute").setAttribute("aria-pressed", String(sound.muted));
   setIcon($("#pc-mute"), sound.muted ? "mute" : "speaker");
-  $("#outputs").replaceChildren(...sound.outputs.map((o) => row({
+  redraw($("#outputs"), sound.outputs.map((o) => [o.id, o.name, o.active]), () => sound.outputs.map((o) => row({
     ic: /headphone|headset|earbud|airpod/i.test(o.name) ? "headphones" : /tv|hdmi/i.test(o.name) ? "tv" : "speaker",
     name: o.name, on: o.active, end: o.active ? "check" : "", click: () => {
       buzz();
-      sound.outputs.forEach((x) => { x.active = x === o; });
+      sound.outputs.forEach((x) => { x.active = x.id === o.id; });  // a newer poll's list, maybe
       drawSound();
       send("/api/sound/output", { id: o.id });
     } })));

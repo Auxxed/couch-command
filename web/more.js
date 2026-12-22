@@ -207,9 +207,10 @@ $("#btn-home-save").addEventListener("click", async () => {
 async function loadDevices() {
   try {
     const { devices } = await api("/api/devices");
-    $("#devices").replaceChildren(...devices.map((d) => {
+    const said = (d) => (d.me ? "This one" : d.seen ? `Used ${ago(d.seen)}` : d.since ? `Signed in ${ago(d.since)}` : "");
+    redraw($("#devices"), devices.map((d) => [d.id, d.name, said(d)]), () => devices.map((d) => {
       const r = el("div", "row"), text = el("span");
-      text.append(el("b", "", d.name), el("small", "", d.me ? "This one" : d.seen ? `Used ${ago(d.seen)}` : d.since ? `Signed in ${ago(d.since)}` : ""));
+      text.append(el("b", "", d.name), el("small", "", said(d)));
       r.append(icon(/desktop|linux|mac|windows/i.test(d.name) ? "pc" : "phone"), text);
       if (!d.me) {
         const x = btn("ghost small", "Sign out", async () => { if (await act("/api/devices/revoke", { id: d.id }, `${d.name} is signed out`)) loadDevices(); });

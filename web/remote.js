@@ -473,10 +473,11 @@ function renderInputList() {
   const tv = (state && state.tv) || {};
   const list = tv.inputs || [];
   if (!list.length) {
-    $("#input-list").replaceChildren(el("p", "muted", tv.online ? "The TV hasn't listed its inputs yet." : "Turn the TV on to see its inputs."));
+    const why = tv.online ? "The TV hasn't listed its inputs yet." : "Turn the TV on to see its inputs.";
+    redraw($("#input-list"), why, () => [el("p", "muted", why)]);
     return;
   }
-  $("#input-list").replaceChildren(...list.map((d) => {
+  redraw($("#input-list"), [list, tv.input], () => list.map((d) => {
     const isOn = d.id === tv.input, port = String(d.id).replace(/_/g, " ");
     return row({ ic: "input", name: d.label || port, on: isOn, cls: d.connected ? "" : "dim", end: isOn ? "check" : "",
       sub: [d.label && d.label !== port ? port : "", isOn ? "On now" : d.connected ? "" : "Nothing plugged in"].filter(Boolean).join(" · "),
