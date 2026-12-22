@@ -709,7 +709,8 @@ body.pc-fs .pc-kb-dock { padding: 8px calc(env(safe-area-inset-right) + 10px) ca
   .tab { padding-top: 34px; }
   .tab > * { max-width: 1120px; margin-left: auto; margin-right: auto; }
   .title { font-size: 38px; }
-  .remote-grid { display: grid; grid-template-columns: minmax(0, 460px) minmax(0, 1fr); gap: 64px; }
+  .remote-main { max-width: 480px; margin: 0 auto; }
+  .remote-side { max-width: 620px; margin: 18px auto 0; }
   .remote-side > .sec { margin-top: 10px; }
   .remote-side .apps { grid-auto-flow: row; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 20px 8px; margin: 0; padding: 0; overflow: visible; }
   .features { grid-template-columns: repeat(2, minmax(0, 340px)); }
@@ -741,6 +742,12 @@ body.pc-fs .pc-kb-dock { padding: 8px calc(env(safe-area-inset-right) + 10px) ca
   body.pc-kb-open.pc-tab-open .tabs { display: flex; }
 }
 @keyframes pop { from { opacity: 0; transform: translateY(18px) scale(.985); } }
+
+/* The apps and cards move beside the remote once there's room for both. */
+@media (min-width: 1060px) and (min-height: 541px) {
+  .remote-grid { display: grid; grid-template-columns: minmax(0, 460px) minmax(0, 1fr); gap: 64px; }
+  .remote-main, .remote-side { max-width: none; margin: 0; }
+}
 
 @media (hover: hover) {
   .round:hover, .chips button:not(.on):hover, .softkeys > *:hover { background: var(--s2); }

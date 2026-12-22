@@ -12,6 +12,7 @@ mkdir -p "${BIN_DIR}" "${UNIT_DIR}"
 
 cat > "${BIN_DIR}/couch-command" <<EOF
 #!/usr/bin/env bash
+export COUCH_PORT="\${COUCH_PORT:-${PORT}}"
 exec /usr/bin/python3 -I "${REPO_DIR}/couchd.py" "\$@"
 EOF
 chmod +x "${BIN_DIR}/couch-command"
@@ -39,6 +40,9 @@ echo "PIN(s):"
 /usr/bin/python3 -I "${REPO_DIR}/couchd.py" pin
 echo ""
 /usr/bin/python3 -I "${REPO_DIR}/couchd.py" doctor
+echo ""
+echo "Sign a phone in:"
+COUCH_PORT="${PORT}" /usr/bin/python3 -I "${REPO_DIR}/couchd.py" pair || true
 echo ""
 echo "Tip: Allow LAN access to port ${PORT} in your firewall, e.g.:"
 echo "  sudo ufw allow from 192.168.0.0/16 to any port ${PORT} proto tcp"
