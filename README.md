@@ -5,7 +5,7 @@ A phone on your home Wi-Fi can drive a Linux PC and the living-room TV. Couch Co
 Website: https://auxxed.github.io/couch-command/
 
 <p>
-  <img src="docs/screenshots/remote.webp" alt="The Remote tab: a small TV showing what's on, with the d-pad and volume under it" width="200">
+  <img src="docs/screenshots/remote.webp" alt="The Remote tab: what's on, the d-pad, volume and the TV's apps" width="200">
   <img src="docs/screenshots/scenes.webp" alt="The Scenes tab: Game Night, Goodnight and two scenes of your own" width="200">
   <img src="docs/screenshots/games.webp" alt="The Games tab: the last game you played, then covers for the rest" width="200">
   <img src="docs/screenshots/sound.webp" alt="The PC's music player with its cover, the volume and the speakers" width="200">
@@ -15,7 +15,7 @@ These show the demo home (`python3 tools/demo.py`), so the shows, games and musi
 
 ## What you can do
 
-- **Remote.** The small TV at the top shows what's on and answers every press. Below it: a d-pad or a swipe pad, volume, inputs, picture and sound modes, typing, and the TV's apps. A second room when a bedroom TV is set up.
+- **Remote.** What's on, with its play and skip buttons, then a d-pad or a swipe pad, volume, inputs, picture and sound modes, typing, and the TV's apps. A second room when a bedroom TV is set up.
 - **Scenes.** Make your own from steps: TV power, input, app and volume, a game, a PC app or link, the PC's sound, lights, a pause. Run one now or in a while.
 - **Game Night.** Stream Steam or the desktop from Sunshine to Moonlight, or use a direct HDMI cable. One tap ends the night and turns the TV off.
 - **Goodnight.** Turn off what you pick, now or later: the TVs, QuickPuff, desk lights, and the PC if you want. Wake-on-LAN can wake it.

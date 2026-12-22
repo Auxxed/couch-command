@@ -27,18 +27,10 @@ function inputName(id) {
 const appLabel = (pkg, name) => name || (appList.find((a) => a.pkg === pkg) || {}).name
   || (/limelight/.test(pkg) ? "Moonlight" : /launcher|tvlauncher/.test(pkg) ? "Home screen" : String(pkg).split(".").pop());
 
-// --- the miniature TV ----------------------------------------------------------------
+// --- what's on ---------------------------------------------------------------------
 
-const ticks = $("#osd-ticks");
-for (let i = 0; i < 24; i++) ticks.append(el("i"));
-
-// What the screen should say, for either room.
+// What the bar above the remote should say, for either room.
 function onScreen() {
-  const job = (now && now.job) || {};
-  if (job.running) {
-    return { on: true, src: job.name, title: job.step || "Starting", busy: true,
-      line: job.n ? Math.max(0.04, (job.i - 1) / job.n) : -1 };
-  }
   const game = now && now.game;
   if (bedroom()) {
     if (!bed) return { on: false, title: "Connecting…" };
@@ -73,67 +65,28 @@ function onScreen() {
   const np = st.nowPlaying && st.nowPlaying.app ? st.nowPlaying : null;
   const name = appLabel(np ? np.app : st.app || "", np ? np.appName : st.appName);
   return { on: true, src: name || "Streamer", title: (np && np.title) || name || "Home screen", sub: np ? np.artist : "", np,
-    color: name === "Home screen" ? "" : appColor(name),
-    line: np && np.duration ? Math.min(1, (np.position || 0) / np.duration) : null };
+    color: name === "Home screen" ? "" : appColor(name) };
 }
 
 let drawnArt = "";
 function drawScreen() {
   const s = onScreen();
-  $("#tvset").classList.toggle("off", !s.on);
-  $("#tvset").classList.toggle("busy", !!s.busy);
-  const src = s.src && s.src !== s.title ? s.src : s.on ? "" : roomName(room);
-  $("#tv-src").textContent = s.np && s.np.state === "paused" ? `${src || s.title} · Paused` : src;
+  const sub = [s.src !== s.title && s.src, s.sub, s.np && s.np.state === "paused" && "Paused"].filter(Boolean).join(" · ");
+  $("#onbar").classList.toggle("off", !s.on);
   $("#tv-title").textContent = s.title;
-  $("#tv-sub").textContent = s.sub || "";
+  $("#tv-sub").textContent = sub;
+  $("#tv-sub").hidden = !sub;
   $("#tv-transport").hidden = !s.np;
   if (s.np) setIcon($("#tv-pp"), s.np.state === "paused" ? "play" : "pause");
-  const line = $("#tv-line");
-  line.hidden = s.line == null;
-  line.classList.toggle("wait", s.line === -1);
-  line.firstElementChild.style.width = s.line >= 0 ? `${s.line * 100}%` : "";
 
   const art = s.game && s.game.art ? `/api/art/${encodeURIComponent(s.game.id)}` : "";
-  const img = $("#tv-art");
-  img.hidden = !art;
-  if (art !== drawnArt) {
-    drawnArt = art;
-    if (art) img.src = art;
-    else img.removeAttribute("src");
-  }
+  drawnArt = art;
   if (tab !== "remote" || !s.on) return setGlow(tab === "remote" ? "" : glowNow);
   if (art) artColor(art).then((c) => { if (tab === "remote" && drawnArt === art) setGlow(c); });
   else setGlow(s.color || "");
 }
 
-// Every press answers on the screen, the way a TV's own display does.
-const KEY_ICONS = { up: "up", down: "down", left: "left", right: "right", back: "back", home: "home",
-  playpause: "playpause", next: "next", previous: "prev", settings: "gear" };
-let osdKeyTimer = 0, osdVolTimer = 0;
-
-function flashKey(key) {
-  const box = $("#osd-key");
-  box.replaceChildren(KEY_ICONS[key] ? icon(KEY_ICONS[key]) : el("b", "", "OK"));
-  box.className = "osd-key";
-  void box.offsetWidth;
-  box.className = `osd-key show ${key}`;
-  clearTimeout(osdKeyTimer);
-  osdKeyTimer = setTimeout(() => { box.className = "osd-key"; }, 420);
-}
-
 let vol = { n: null, max: 100, muted: false, until: 0 };
-function showVolume(n, muted, max = 100) {
-  const box = $("#osd-vol");
-  box.classList.toggle("muted", muted);
-  setIcon($("#osd-vol-icon"), muted ? "mute" : "speaker");
-  $("#osd-vol-n").textContent = n == null ? "" : String(n);
-  ticks.hidden = n == null;
-  if (n != null) [...ticks.children].forEach((t, i) => t.classList.toggle("on", i < Math.round(n / max * 24)));
-  box.classList.add("show");
-  clearTimeout(osdVolTimer);
-  osdVolTimer = setTimeout(() => box.classList.remove("show"), 1400);
-}
-
 function drawVolume() {
   const b = $("#vol-read");
   setIcon(b, vol.muted ? "mute" : "speaker");
@@ -325,7 +278,6 @@ async function sendPower(target) {
 
 function sendKey(key, long = false) {
   buzz(long ? 25 : 8);
-  flashKey(key);
   api(bedroom() ? "/api/bedroom/key" : "/api/tv/key", long ? { key, long: true } : { key })
     .catch((e) => toast(e.message, true));
   if (key === "playpause") setTimeout(refresh, 500);
@@ -340,7 +292,6 @@ function sendVolume(action) {
   }
   vol.until = Date.now() + 1500;  // a poll that left before this press can't undo it
   drawVolume();
-  showVolume(vol.n, vol.muted, vol.max);
   api(tvPath(), { action }).catch((e) => toast(e.message, true));
 }
 

@@ -61,26 +61,16 @@
             </header>
 
             <!-- The TV in miniature: what's on, lit in its colour, and the answer to every press. -->
-            <div class="tvset" id="tvset">
-              <div class="tv-face" id="tv-face">
-                <img class="tv-art" id="tv-art" alt="" hidden>
-                <div class="tv-text" aria-live="polite">
-                  <p class="tv-src" id="tv-src"></p>
-                  <h1 class="tv-title" id="tv-title">Connecting…</h1>
-                  <p class="tv-sub" id="tv-sub"></p>
-                </div>
-                <div class="tv-line" id="tv-line" hidden><span></span></div>
-                <div class="tv-transport" id="tv-transport" hidden>
-                  <button data-key="previous" aria-label="Previous"><svg class="i" aria-hidden="true"><use href="/icons.svg#prev"/></svg></button>
-                  <button data-key="playpause" aria-label="Play or pause" id="tv-pp"><svg class="i" aria-hidden="true"><use href="/icons.svg#play"/></svg></button>
-                  <button data-key="next" aria-label="Next"><svg class="i" aria-hidden="true"><use href="/icons.svg#next"/></svg></button>
-                </div>
-                <div class="osd-key" id="osd-key" aria-hidden="true"></div>
-                <div class="osd-vol" id="osd-vol" aria-hidden="true">
-                  <span id="osd-vol-icon"><svg class="i" aria-hidden="true"><use href="/icons.svg#speaker"/></svg></span><div class="ticks" id="osd-ticks"></div><b id="osd-vol-n">0</b>
-                </div>
+            <div class="onbar off" id="onbar">
+              <div class="onbar-text" aria-live="polite">
+                <h1 id="tv-title">Connecting…</h1>
+                <p id="tv-sub" hidden></p>
               </div>
-              <i class="tv-led" aria-hidden="true"></i>
+              <div class="onbar-keys" id="tv-transport" hidden>
+                <button data-key="previous" aria-label="Previous"><svg class="i" aria-hidden="true"><use href="/icons.svg#prev"/></svg></button>
+                <button data-key="playpause" aria-label="Play or pause" id="tv-pp"><svg class="i" aria-hidden="true"><use href="/icons.svg#play"/></svg></button>
+                <button data-key="next" aria-label="Next"><svg class="i" aria-hidden="true"><use href="/icons.svg#next"/></svg></button>
+              </div>
             </div>
 
             <div class="sources">
