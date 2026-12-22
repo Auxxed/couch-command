@@ -117,7 +117,7 @@ def desktop_png(w=960, h=540):
 
 POINTER = {"x": 0.45, "y": 0.4}
 TV = {"online": True, "power": "Active", "volume": 18, "muted": False, "input": "HDMI_1", "backlight": 60,
-      "soundMode": "movie", "sleepLeft": 0,
+      "soundMode": "movie", "sleepLeft": 0, "padTarget": "streamer",
       "inputs": [{"id": "HDMI_1", "label": "Google TV", "connected": True},
                  {"id": "HDMI_2", "label": "PC", "connected": True},
                  {"id": "HDMI_3", "label": "PS5", "connected": True},
@@ -359,6 +359,7 @@ def main():
         media_action=media_action, sound_view=sound_view, sound_route=sound_route, capabilities=capabilities,
         tv_display_on=lambda: False, tv_cable_connected=lambda status=None: False, audio_target=lambda: "desk",
         sunshine_apps=lambda: ["Steam", "Desktop"], watch_input=lambda: None, tv_picture=lambda mode: True,
+        tv_button=lambda key: None, tv_driver=lambda cfg=None: "none" if PLAIN else "plugin",
         monitors=lambda: [{"name": "DP-1", "description": "Desk", "width": 1920, "height": 1080, "x": 0, "y": 0,
                            "scale": 1, "focused": True}],
         cursor_pos=lambda: (POINTER["x"] * 1920, POINTER["y"] * 1080),

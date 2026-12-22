@@ -248,9 +248,11 @@ option { color: #111; background: #fff; }
 
 .softkeys { display: flex; gap: 8px; margin-top: 16px; }
 .softkeys > * { flex: 1; min-height: 54px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; border-radius: 16px; font-size: 13px; font-weight: 540; color: var(--ink-2); cursor: pointer; transition: background .15s, color .15s; }
+.softkeys span { white-space: nowrap; }
 .softkeys .i { width: 21px; height: 21px; color: var(--foreground); }
 .softkeys > *:active { background: var(--s2); }
 .softkeys [aria-pressed="true"], .softkeys [aria-expanded="true"] { background: color-mix(in srgb, var(--accent) 17%, transparent); color: var(--foreground); }
+.deck.menus .pad, .deck.menus .swipe { box-shadow: 0 0 0 2px var(--accent); }
 .softkeys.two { margin-top: 10px; }
 .softkeys.two > * { flex-direction: row; gap: 10px; background: var(--s1); min-height: 50px; font-size: 15px; color: var(--foreground); }
 .key-label input { position: absolute; width: 1px; height: 1px; opacity: 0; }
@@ -740,3 +742,4 @@ body.pc-fs .pc-kb-dock { padding: 8px calc(env(safe-area-inset-right) + 10px) ca
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
   .filling::after { animation-duration: var(--hold) !important; }
 }
+@media (max-width: 350px) { .softkeys > * { font-size: 11.5px; } }

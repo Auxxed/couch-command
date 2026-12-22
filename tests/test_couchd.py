@@ -1315,6 +1315,27 @@ print(json.dumps({{"ok": True}}))
         couchd.detach = self.launched.append
         couchd.sunshine = lambda path, body=None: self.api.append(path) or {"status": True}
 
+    def test_menus_sends_buttons_to_the_tv_itself(self):
+        cookie = self.login()
+        driver, couchd.tv_driver = couchd.tv_driver, lambda cfg=None: "plugin"
+        self.addCleanup(setattr, couchd, "tv_driver", driver)
+        sent, old = [], couchd.tv
+        couchd.tv = lambda *a, **k: sent.append(a) or "ok"
+        self.addCleanup(setattr, couchd, "tv", old)
+        for key in ("right", "ok", "settings"):
+            self.assertEqual(self.request("POST", "/api/tv/key", {"key": key, "menus": True}, cookie)[0], 200)
+        with open(self.tvlog) as f:
+            self.assertEqual(f.read().split("\n")[:3], ["button RIGHT", "button ENTER", "button QMENU"])
+        self.assertEqual(sent, [])  # none of them went to the box on screen
+        self.assertEqual(self.request("POST", "/api/tv/key", {"key": "next", "menus": True}, cookie)[0], 400)
+        self.assertEqual(self.request("POST", "/api/tv/key", {"key": "ok"}, cookie)[0], 200)
+        self.assertEqual(sent, [("key", "ok")])
+        with open(self.bridge, "w") as f:
+            f.write('print(\'{"ok": false, "error": "TV did not answer"}\')')
+        status, body, _ = self.request("POST", "/api/tv/key", {"key": "ok", "menus": True}, cookie)
+        self.assertGreaterEqual(status, 400)
+        self.assertIn("didn't take", body["error"])
+
     def tearDown(self):
         try:
             os.remove(couchd.PICTURE_FLAG)

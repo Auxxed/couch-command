@@ -1144,6 +1144,22 @@ PICTURE_FLAG = os.path.join(STATE_DIR, "game-picture")
 _picture = {"lock": threading.Lock(), "watching": False}
 
 
+# While the Streamer is showing, the plugin sends the arrows there. The TV's own pop-ups (an update, a
+# sleep warning) and menus only hear buttons sent to the TV itself.
+TV_BUTTONS = {"up": "UP", "down": "DOWN", "left": "LEFT", "right": "RIGHT", "ok": "ENTER", "back": "BACK",
+              "home": "HOME", "settings": "QMENU"}
+
+
+def tv_button(key):
+    ok, out = run(["python3", "-I", "-S", TV_BRIDGE, "button", TV_BUTTONS[key]], timeout=6)
+    try:
+        ok = ok and json.loads(out.splitlines()[-1]).get("ok") is True
+    except (ValueError, IndexError, AttributeError):
+        ok = False
+    if not ok:
+        raise RuntimeError("the TV didn't take that button")
+
+
 def tv_picture(mode):
     ok, out = run(["python3", "-I", "-S", TV_BRIDGE, "picturemode", mode], timeout=15)
     try:
@@ -3462,7 +3478,7 @@ def bedroom_route(path, data):
 
 TV_FEATURES = {
     "plugin": ("inputs", "volumeSet", "picture", "sound", "backlight", "sleep", "screenOff",
-               "findRemote", "type", "link", "pc"),
+               "findRemote", "type", "link", "pc", "menus"),
     "roku": ("inputs", "type", "link"),
     "android": ("volumeSet", "type", "link"),
     "none": (),
@@ -5514,6 +5530,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             key = data.get("key")
             if key not in KEYS:
                 raise ValueError("unknown key")
+            if data.get("menus") is True:
+                if tv_driver(cfg) != "plugin" or key not in TV_BUTTONS:
+                    raise ValueError("that button doesn't work the TV's own menus")
+                tv_button(key)
+                return {}
             tv("key", f"{key}_long" if data.get("long") else key)
             return {}
         if path == "/api/tv/app":

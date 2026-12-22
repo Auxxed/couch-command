@@ -111,6 +111,7 @@ function showRoom() {
   $("#tv-inputs").hidden = bedOn || plugin || !((state && state.tv && state.tv.inputs) || []).length;
   $("#bed-inputs").hidden = !bedOn || !(bed && bed.tv && bed.tv.keys);
   $("#btn-type").hidden = !bedOn && !has("type");
+  drawMenus();
   $("#btn-tv-controls").hidden = bedOn || !["volumeSet", "backlight", "picture", "sound", "sleep"].some(has);
   $$("#tv-sheet [data-needs]").forEach((n) => { n.hidden = !has(n.dataset.needs); });
   $("#type-text").placeholder = "Type, or paste a link";
@@ -277,13 +278,41 @@ async function sendPower(target) {
 
 // --- keys --------------------------------------------------------------------------------------
 
+// The arrows go to the box on screen. This sends them to the TV itself, for its own menus and for pop-ups
+// like an update, which the box never hears about. It switches itself off after two quiet minutes.
+const MENU_KEYS = ["up", "down", "left", "right", "ok", "back", "home", "settings"];
+let menusTimer = 0;
+
+function drawMenus() {
+  const b = $("#btn-tv-menus");
+  b.hidden = bedroom() || !has("menus") || !(state && state.tv && state.tv.padTarget === "streamer");
+  if (b.hidden) setMenus(false);
+  b.setAttribute("aria-pressed", String(!!menusTimer));
+  $("#deck").classList.toggle("menus", !!menusTimer);
+}
+
+function setMenus(on) {
+  clearTimeout(menusTimer);
+  menusTimer = on ? setTimeout(() => { setMenus(false); drawMenus(); }, 120000) : 0;
+}
+
+$("#btn-tv-menus").addEventListener("click", () => {
+  buzz();
+  setMenus(!menusTimer);
+  drawMenus();
+  toast(menusTimer ? "The arrows and OK now work the TV's own menus and pop-ups" : "The arrows are back on what you're watching");
+});
+
 const pressTv = makeLane((path, body) => api(path, body, bedroom() ? 12000 : 8000).catch((e) => {
   toast(e.message, true);
   throw e;
 }));
 
 function sendKey(key, long = false, held = false) {
-  if (!pressTv([bedroom() ? "/api/bedroom/key" : "/api/tv/key", long ? { key, long: true } : { key }], held)) return;
+  const menus = !!menusTimer && !bedroom() && MENU_KEYS.includes(key);
+  const body = menus ? { key, menus: true } : long ? { key, long: true } : { key };
+  if (!pressTv([bedroom() ? "/api/bedroom/key" : "/api/tv/key", body], held)) return;
+  if (menus) setMenus(true);
   buzz(long ? 25 : 8);
   if (key === "playpause") setTimeout(refresh, 500);
 }
