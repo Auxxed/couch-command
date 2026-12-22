@@ -1317,8 +1317,8 @@ print(json.dumps({{"ok": True}}))
 
     def test_volume_moves_by_one_whatever_the_plugins_step(self):
         cookie = self.login()
-        saved = couchd.tv_driver, couchd.tv, couchd.tv_status
-        self.addCleanup(lambda: [setattr(couchd, n, f) for n, f in zip(("tv_driver", "tv", "tv_status"), saved)])
+        self.addCleanup(setattr, couchd, "tv_driver", couchd.tv_driver)  # tearDown puts tv_status back
+        self.addCleanup(setattr, couchd, "tv", couchd.tv)
         room = {"online": True, "volume": 24}
         sent = []
 
