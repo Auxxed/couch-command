@@ -411,6 +411,7 @@ async function fillStep(kind, d) {
     Object.assign(input, { type: "range", min, max, step: 1, value: start });
     input.setAttribute("aria-label", d.name);
     wrap.append(input, out);
+    steady(input);
     slider(input, out, String, () => {});
     body.replaceChildren(wrap, btn("primary", "Add it", () => addStep(kind, { [key]: Number(input.value) })));
     return;

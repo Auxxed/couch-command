@@ -5,13 +5,14 @@ let now = null;          // /api/now: the job, timers, the running game and what
 let nowTimer = 0, pollTimer = 0;
 let refreshSeq = 0;
 let misses = 0;          // failed polls in a row
-let webStamp = "";
+let nowSeq = 0, nowBusy = false;
 
 // --- sign in ---------------------------------------------------------------------------
 
 let pin = "";
 
 function showLogin() {
+  $("#away").hidden = true;
   if (!$("#login").hidden) return;  // several polls can hear "signed out" at once
   stopPolling();
   if (!signedOut()) leavePcTab(false);
@@ -80,21 +81,32 @@ async function refresh() {
 
 async function pollNow(wait) {
   clearTimeout(nowTimer);
+  const seq = ++nowSeq;  // an answer that was already on its way says nothing about what was just pressed
+  nowBusy = false;
   if (wait) {
     nowTimer = setTimeout(pollNow, wait);
     return;
   }
   if (document.hidden || signedOut()) return;
+  nowBusy = true;
   try {
-    takeNow(await api("/api/now"));
+    const next = await api("/api/now", undefined, misses ? 2500 : 4000);
+    if (seq !== nowSeq) return;
+    takeNow(next);
     if (misses > 1) comeBack();
     misses = 0;
   } catch (e) {
+    if (seq !== nowSeq) return;
     if (e instanceof Unreachable && ++misses > 1) $("#away").hidden = false;
   }
+  nowBusy = false;
   if (signedOut()) return;
-  clearTimeout(nowTimer);
-  nowTimer = setTimeout(pollNow, misses ? 2000 : now && now.job.running ? 700 : viewing("sound") ? 2000 : 3000);
+  nowTimer = setTimeout(pollNow, misses ? (misses > 1 ? 2000 : 500) : now && now.job.running ? 700 : viewing("sound") ? 2000 : 3000);
+}
+
+// Something else couldn't reach the PC: find out now, not at the next poll.
+function checkNow() {
+  if (!nowBusy && !misses) pollNow(0);
 }
 
 function takeNow(next) {
@@ -108,8 +120,7 @@ function takeNow(next) {
     lastJobAt = job.at;
   } else if (!lastJobAt) lastJobAt = job.at || 1;
   if (wasTheme !== undefined && wasTheme !== null && next.theme !== wasTheme) applyTheme(next.theme);
-  if (next.web && webStamp && next.web !== webStamp) webStale = true;
-  webStamp = next.web || webStamp;
+  takeStamp(next.web);
   timers = next.timers || [];
   takePlayers(next.media || []);
   drawNowbar();
@@ -120,14 +131,28 @@ function takeNow(next) {
   if (hadGame && !next.game && tab === "games") loadGames();
 }
 
-// The PC updated itself while this page was in the background: take the new page on the way back in.
-let webStale = false;
+// The PC updated itself: take the new page as soon as that interrupts nothing. The new stamp has to show up
+// in two polls in a row, because the PC restarts this app's server moments after the files change.
+let webStamp = "", webNext = "", lastTouch = 0;
+for (const type of ["pointerdown", "keydown"]) document.addEventListener(type, () => { lastTouch = performance.now(); }, true);
+
+const inUse = () => performance.now() - lastTouch < 1500 || !!openSheets.length || onScreenView() || !$("#upload").hidden
+  || now.job.running || [...$$("#app input, #app textarea")].some((n) => n.offsetParent && n.type !== "range" && n.type !== "file" && n.value);
+
+function takeStamp(stamp) {
+  if (!stamp) return;
+  if (!webStamp) webStamp = stamp;
+  if (stamp === webStamp) webNext = "";
+  else if (stamp !== webNext) webNext = stamp;
+  else if (!inUse()) location.reload();
+}
 
 function comeBack() {
   $("#away").hidden = true;
   loadCaps().then(() => { refresh(); loadApps(); });
 }
-$("#btn-retry").addEventListener("click", () => { buzz(); pollNow(0); });
+let retry = () => pollNow(0);
+$("#btn-retry").addEventListener("click", () => { buzz(); retry(); });
 
 function stopPolling() {
   clearTimeout(pollTimer);
@@ -139,7 +164,6 @@ function stopPolling() {
 document.addEventListener("visibilitychange", () => {
   if (signedOut()) return;
   if (document.hidden) return stopPolling();
-  if (webStale && !openSheets.length) return location.reload();
   pollNow(0);
   refresh();
   pollPeak();
@@ -165,7 +189,7 @@ function drawNowbar() {
     parts.push({ game: g, name: g.name, sub: playedFor(g), open: () => go("games") });
   } else if (p && p.status === "playing" && !(tab === "pc" && pcView !== "tools")) {
     key = `media${p.id}${p.title}`;
-    parts.push({ art: p.art, name: p.title || p.app, sub: p.artist || p.app, open: () => go("pc", "sound"), end: ["pause", "Pause", () => media("playpause")] });
+    parts.push({ art: p.art, name: p.title || p.app, sub: p.artist || p.app, open: () => go("pc", "sound"), end: ["pause", "Pause", () => media("playpause", {}, p.id)] });
   } else if (timers.length && tab !== "scenes") {
     key = `timer${timers[0].id}`;
     parts.push({ ic: "clock", name: timers[0].name, sub: untilTime(timers[0].at), open: () => go("scenes") });
@@ -281,9 +305,9 @@ document.addEventListener("keydown", (e) => {
   const onButton = e.target.closest("button, a");
   if (onButton && (e.key === "Enter" || e.key === " ")) return;
   if (onButton && e.key.startsWith("Arrow")) onButton.blur();  // so the Enter that follows is OK, not that button
-  if (KEYS[e.key]) sendKey(KEYS[e.key], e.shiftKey && e.key === "Enter");
-  else if (e.key === "+" || e.key === "=") sendVolume("up");
-  else if (e.key === "-") sendVolume("down");
+  if (KEYS[e.key]) { if (!e.repeat || e.key.startsWith("Arrow")) sendKey(KEYS[e.key], e.shiftKey && e.key === "Enter", e.repeat); }
+  else if (e.key === "+" || e.key === "=") sendVolume("up", e.repeat);
+  else if (e.key === "-") sendVolume("down", e.repeat);
   else if (e.key === "m") sendVolume("mute");
   else return;
   e.preventDefault();
@@ -312,19 +336,28 @@ async function startApp() {
 (async () => {
   syncChrome();
   const code = (location.hash.match(/^#pair=([\w-]{8,64})$/) || [])[1];
-  try {
-    const me = await api("/api/me");
-    if (me.authed) return await startApp();
-    showLogin();
-    $("#login").hidden = false;
-    if (code) {
-      try { history.replaceState(null, "", "/"); } catch { /* ignore */ }
-      await signIn({ code });
-    }
-  } catch (e) {
-    if (signedOut()) {
-      $("#login").hidden = false;
-      $("#pin-error").textContent = e.message;
+  for (;;) {
+    try {
+      const me = await api("/api/me", undefined, 5000);
+      if (me.authed) await startApp();
+      else {
+        showLogin();
+        if (code) {
+          try { history.replaceState(null, "", "/"); } catch { /* ignore */ }
+          await signIn({ code });
+        }
+      }
+      break;
+    } catch (e) {
+      if (!(e instanceof Unreachable)) {  // startApp already showed the sign-in screen if that's what's needed
+        showLogin();
+        $("#pin-error").textContent = e.message;
+        break;
+      }
+      $("#away").hidden = false;
+      await new Promise((again) => { retry = again; setTimeout(again, 2000); });
     }
   }
+  $("#away").hidden = true;
+  retry = () => pollNow(0);
 })();

@@ -252,7 +252,7 @@ async function sendPower(target) {
     e.preventDefault();
     const startOn = powerEl.getAttribute("aria-checked") === "true";
     const travel = Math.max(16, powerEl.clientWidth - powerThumb.offsetWidth - 8);
-    powerDrag = { id: e.pointerId, startX: e.clientX, startOn, travel, ratio: startOn ? 1 : 0, moved: false };
+    powerDrag = { id: e.pointerId, startX: e.clientX, startY: e.clientY, startOn, travel, ratio: startOn ? 1 : 0, moved: false };
     try { powerEl.setPointerCapture(e.pointerId); } catch { /* synthetic event */ }
     powerEl.style.setProperty("--slide", String(powerDrag.ratio));
     powerEl.classList.add("dragging");
@@ -262,6 +262,7 @@ async function sendPower(target) {
     if (!powerDrag || e.pointerId !== powerDrag.id) return;
     const dx = e.clientX - powerDrag.startX;
     if (Math.abs(dx) >= 5) powerDrag.moved = true;
+    else if (!powerDrag.moved && Math.abs(e.clientY - powerDrag.startY) > 16) return finish(e, true);  // going past, not pressing
     powerDrag.ratio = Math.max(0, Math.min(1, (powerDrag.startOn ? 1 : 0) + dx / powerDrag.travel));
     powerEl.style.setProperty("--slide", powerDrag.ratio.toFixed(3));
     powerEl.classList.toggle("drag-on", powerDrag.ratio >= 0.5);
@@ -276,14 +277,19 @@ async function sendPower(target) {
 
 // --- keys --------------------------------------------------------------------------------------
 
-function sendKey(key, long = false) {
+const pressTv = makeLane((path, body) => api(path, body, bedroom() ? 12000 : 8000).catch((e) => {
+  toast(e.message, true);
+  throw e;
+}));
+
+function sendKey(key, long = false, held = false) {
+  if (!pressTv([bedroom() ? "/api/bedroom/key" : "/api/tv/key", long ? { key, long: true } : { key }], held)) return;
   buzz(long ? 25 : 8);
-  api(bedroom() ? "/api/bedroom/key" : "/api/tv/key", long ? { key, long: true } : { key })
-    .catch((e) => toast(e.message, true));
   if (key === "playpause") setTimeout(refresh, 500);
 }
 
-function sendVolume(action) {
+function sendVolume(action, held = false) {
+  if (!pressTv([tvPath(), { action }], held)) return;
   buzz();
   if (action === "mute") vol.muted = !vol.muted;
   else {
@@ -292,34 +298,49 @@ function sendVolume(action) {
   }
   vol.until = Date.now() + 1500;  // a poll that left before this press can't undo it
   drawVolume();
-  api(tvPath(), { action }).catch((e) => toast(e.message, true));
 }
 
-// Press and hold repeats.
+// Press and hold repeats. A finger on these may be starting to scroll the page, so a touch counts when it
+// lifts, or after a moment of holding still; if the page scrolls, the browser cancels it and nothing is sent.
+// The arrow ring doesn't scroll, so its keys go out at once.
 function repeats(b, send, every, wanted = true) {
-  let delay = 0, repeat = 0;
-  const stop = () => { clearTimeout(delay); clearInterval(repeat); b.classList.remove("down"); };
+  const atOnce = !!b.closest("#pad");
+  let delay = 0, repeat = 0, held = null;
+  const stop = () => { clearTimeout(delay); clearInterval(repeat); held = null; b.classList.remove("down"); };
+  const fire = () => {
+    held.sent = true;
+    send(false);
+    if (wanted) delay = setTimeout(() => { repeat = setInterval(() => send(true), every); }, 430);
+  };
   b.addEventListener("pointerdown", (e) => {
     if (e.button !== 0 && e.pointerType === "mouse") return;
-    e.preventDefault();
     stop();
     b.classList.add("down");
-    send();
-    if (wanted) delay = setTimeout(() => { repeat = setInterval(send, every); }, 430);
+    held = { x: e.clientX, y: e.clientY, sent: false, pinned: atOnce || e.pointerType === "mouse" };
+    if (held.pinned) {
+      e.preventDefault();
+      fire();
+    } else if (wanted) delay = setTimeout(fire, 220);
+  });
+  b.addEventListener("pointermove", (e) => {
+    if (held && !held.pinned && Math.hypot(e.clientX - held.x, e.clientY - held.y) > 24) stop();
+  });
+  b.addEventListener("pointerup", () => {
+    if (held && !held.sent) send(false);
   });
   b.addEventListener("keydown", (e) => {
     if (e.key !== "Enter" && e.key !== " ") return;
     e.preventDefault();
     e.stopPropagation();
-    send();
+    if (wanted || !e.repeat) send(e.repeat);
   });
   ["pointerup", "pointerleave", "pointercancel"].forEach((ev) => b.addEventListener(ev, stop));
   b.addEventListener("contextmenu", (e) => e.preventDefault());
 }
 
-$$("[data-tv]").forEach((b) => repeats(b, () => sendVolume(b.dataset.tv), 170, b.dataset.tv !== "mute"));
+$$("[data-tv]").forEach((b) => repeats(b, (held) => sendVolume(b.dataset.tv, held), 170, b.dataset.tv !== "mute"));
 $$("[data-key]").forEach((b) => {
-  if (b.dataset.key !== "ok") repeats(b, () => sendKey(b.dataset.key), 160, ["up", "down", "left", "right"].includes(b.dataset.key));
+  if (b.dataset.key !== "ok") repeats(b, (held) => sendKey(b.dataset.key, false, held), 160, ["up", "down", "left", "right"].includes(b.dataset.key));
 });
 
 // OK: a tap selects, a hold is the long press that opens options on a TV.
@@ -366,7 +387,7 @@ $$("[data-key]").forEach((b) => {
     quiet();
     still = setTimeout(() => {
       if (!f) return;
-      if (f.key) again = setInterval(() => sendKey(f.key), 170);
+      if (f.key) again = setInterval(() => sendKey(f.key, false, true), 170);
       else { f.done = true; sendKey("ok", true); }
     }, 450);
   };
@@ -438,7 +459,19 @@ $("#btn-input").addEventListener("click", () => { renderInputList(); openSheet("
 // --- picture and sound sheet ------------------------------------------------------------------------
 
 function slider(input, read, show, send, ms = 180) {
-  let timer = 0;
+  let timer = 0, next = null, sending = false;
+  // One value at a time, always ending on the newest: an older one must never land last.
+  const push = async (value) => {
+    next = value;
+    if (sending) return;
+    sending = true;
+    while (next !== null) {
+      const v = next;
+      next = null;
+      await send(v);
+    }
+    sending = false;
+  };
   const s = { busy: false, set(v) { if (!s.busy) { input.value = String(v); draw(); } } };
   const draw = () => {
     input.style.setProperty("--p", String((input.value - input.min) / (input.max - input.min)));
@@ -448,11 +481,12 @@ function slider(input, read, show, send, ms = 180) {
     s.busy = true;
     draw();
     clearTimeout(timer);
-    timer = setTimeout(() => send(Number(input.value)), ms);
+    timer = setTimeout(() => push(Number(input.value)), ms);
   });
   input.addEventListener("change", () => {
     clearTimeout(timer);
-    send(Number(input.value));
+    draw();
+    push(Number(input.value));
     setTimeout(() => { s.busy = false; }, 900);  // let the last value land before polls draw again
   });
   draw();
@@ -462,10 +496,10 @@ function slider(input, read, show, send, ms = 180) {
 const tvVol = slider($("#tv-vol"), $("#tv-vol-read"), String, (value) => {
   vol = { ...vol, n: value, muted: false, until: Date.now() + 1500 };
   drawVolume();
-  api("/api/tv", { action: "volume", value }).catch((e) => toast(e.message, true));
+  return api("/api/tv", { action: "volume", value }, 8000).catch((e) => toast(e.message, true));
 });
 const tvBack = slider($("#tv-back"), $("#tv-back-read"), (v) => `${v}%`, (level) =>
-  api("/api/tv/backlight", { level }).catch((e) => toast(e.message, true)), 220);
+  api("/api/tv/backlight", { level }, 8000).catch((e) => toast(e.message, true)), 220);
 
 function renderTvControls() {
   const tv = (state && state.tv) || {};

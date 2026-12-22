@@ -90,19 +90,29 @@ const roomName = (r) => (caps && caps.names[r]) || (r === "bedroom" ? "Bedroom" 
 
 class Unreachable extends Error {}
 
-async function api(path, body) {
+// Every request has a time limit: a PC that's asleep doesn't refuse a connection, it just never answers.
+// Limits stay above the PC's own for the same job, so a slow TV isn't mistaken for a missing PC.
+async function api(path, body, ms = body === undefined ? 20000 : 60000) {
   const opts = body === undefined
     ? { credentials: "same-origin" }
     : { method: "POST", credentials: "same-origin",
         headers: { "Content-Type": "application/json", "X-Couch": "1" },
         body: JSON.stringify(body) };
-  let res;
+  const stop = new AbortController();
+  const late = setTimeout(() => stop.abort(), ms);
+  let res, data;
   try {
-    res = await fetch(path, opts);
+    res = await fetch(path, { ...opts, signal: stop.signal });
+    data = await res.json().catch((e) => {
+      if (stop.signal.aborted) throw e;
+      return { ok: false, error: "The PC gave an answer this app can't read" };
+    });
   } catch {
+    if (path !== "/api/now") checkNow();
     throw new Unreachable("Can't reach the PC");
+  } finally {
+    clearTimeout(late);
   }
-  const data = await res.json().catch(() => ({ ok: false, error: "The PC gave an answer this app can't read" }));
   if (res.status === 401) {
     showLogin();
     throw new Error("Sign in first");
@@ -150,6 +160,53 @@ function buzz(pattern = 8) {
     else if (ticker && !/^(INPUT|TEXTAREA)$/.test((document.activeElement || {}).tagName)) ticker.click();
   } catch { /* not allowed yet */ }
 }
+
+// A finger that lands on a slider may only be scrolling past it, and some phones move the slider the
+// moment it's touched. So a touch changes nothing for the first quarter second unless it goes sideways,
+// and if the page scrolls instead, the slider goes back to where it was.
+function steady(input) {
+  let t = null;
+  const tell = (type) => {
+    const e = new Event(type, { bubbles: true });
+    e.ours = true;
+    input.dispatchEvent(e);
+  };
+  const scroller = () => {
+    let n = input.parentElement;
+    while (n && !(n.scrollHeight > n.clientHeight && /auto|scroll/.test(getComputedStyle(n).overflowY))) n = n.parentElement;
+    return n;
+  };
+  const watch = () => {
+    if (!t || t.dropped || t.sideways || !t.box || Math.abs(t.box.scrollTop - t.top) < 6) return;
+    t.dropped = true;
+    input.value = t.value;
+    if (!t.passed) return;
+    tell("input");  // it already went out: send the old value after it
+    tell("change");
+  };
+  input.addEventListener("pointerdown", (e) => {
+    if (t && t.box) t.box.removeEventListener("scroll", watch);
+    t = null;
+    if (e.pointerType === "mouse") return;
+    const box = scroller();
+    t = { value: input.value, x: e.clientX, at: performance.now(), box, top: box ? box.scrollTop : 0 };
+    if (box) box.addEventListener("scroll", watch, { passive: true });
+  });
+  input.addEventListener("pointermove", (e) => { if (t && Math.abs(e.clientX - t.x) > 8) t.sideways = true; });
+  input.addEventListener("input", (e) => {
+    if (!t || e.ours) return;
+    if (t.dropped || (!t.sideways && performance.now() - t.at < 250)) {
+      t.waiting = true;
+      e.stopImmediatePropagation();
+    } else t.passed = true;
+  });
+  input.addEventListener("change", (e) => {
+    if (!t || e.ours) return;
+    if (t.dropped) return e.stopImmediatePropagation();
+    if (t.waiting && !t.passed) tell("input");  // a quick tap: what was held back counts after all
+  });
+}
+$$('input[type="range"]').forEach(steady);  // first in line, before anything else listens to them
 
 let toastTimer = 0;
 function toast(text, bad = false) {

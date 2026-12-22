@@ -50,7 +50,7 @@ class HomeCase(base.WebCase):
         wait_for(lambda: not couchd.JOB.snapshot()["running"])
         for name, value in self.kept.items():
             setattr(couchd, name, value)
-        couchd._media.update(at=0.0, players=[])
+        couchd._media.update(at=0.0, players=[], stuck={})
         couchd._running.update(at=0.0, game=None)
         couchd.forget_main_tv()
 
@@ -123,6 +123,26 @@ class Media(HomeCase):
         self.assertEqual((p["app"], p["status"], p["title"], p["artist"], p["length"], p["position"]),
                          ("Tape Deck", "playing", "Night Drive", "A, B", 241.0, 63.0))
         self.assertEqual((p["canNext"], p["canPrevious"], p["canSeek"]), (True, False, True))
+
+    def test_a_player_that_hangs_does_not_hold_up_the_phone(self):
+        self.bus["list"].append({"name": "org.mpris.MediaPlayer2.frozen"})
+        answer, asked = couchd._bus, []
+
+        def bus(*args, timeout=3):
+            if "org.mpris.MediaPlayer2.frozen" in args:
+                asked.append(timeout)
+                return None
+            return answer(*args, timeout=timeout)
+        couchd._bus = bus
+        couchd._media["stuck"] = {}
+        for _ in range(3):
+            couchd._media["at"] = 0.0
+            self.assertEqual([p["app"] for p in self.get("/api/now")[1]["media"]], ["Tape Deck"])
+        self.assertEqual(asked, [1])  # one short wait, then it's left alone for a while
+        couchd._media["stuck"] = {n: 0 for n in couchd._media["stuck"]}
+        couchd._media["at"] = 0.0
+        self.get("/api/now")
+        self.assertEqual(asked, [1, 1])
 
     def test_buttons_and_seeking(self):
         self.assertEqual(self.post("/api/media", {"action": "playpause"})[0], 200)

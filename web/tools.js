@@ -43,8 +43,8 @@ const playedTo = (p) => {
   return p.length ? Math.min(at, p.length) : at;
 };
 
-async function media(action, extra = {}) {
-  const p = player();
+async function media(action, extra = {}, id = "") {
+  const p = id ? players.find((x) => x.id === id) : player();
   if (!p) return;
   buzz();
   if (action === "playpause") {
@@ -96,6 +96,7 @@ function drawPlayer() {
       const input = el("input");
       Object.assign(input, { type: "range", id: "seek", min: 0, max: Math.round(p.length), step: 1, disabled: !p.canSeek });
       input.setAttribute("aria-label", "Position");
+      steady(input);
       input.addEventListener("input", () => { seeking = true; drawSeek(); });
       input.addEventListener("change", () => {
         const to = Number(input.value);
@@ -137,7 +138,7 @@ function drawSeek() {
 
 // --- mixer ---------------------------------------------------------------------------------------
 
-const send = (path, body) => api(path, body).catch((e) => toast(e.message, true));
+const send = (path, body) => api(path, body, 12000).catch((e) => toast(e.message, true));
 const pcVol = slider($("#pc-vol"), $("#pc-vol-read"), (v) => `${v}`, (value) => send("/api/sound/volume", { value }));
 $("#pc-mute").addEventListener("click", () => {
   if (!sound) return;
@@ -198,6 +199,7 @@ function drawSound() {
       const input = el("input"), out = el("output"), fader = el("div", "fader");
       Object.assign(input, { type: "range", min: 0, max: 100, step: 1, value: a.volume });
       input.setAttribute("aria-label", `${a.name} volume`);
+      steady(input);
       text.append(el("b", "", a.name), el("small"));
       top.append(text);
       fader.append(input, out);

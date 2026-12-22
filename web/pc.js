@@ -84,7 +84,7 @@ async function pcPump() {
   }
   pcBusy = true;
   try {
-    await api(item.path, item.body);
+    await api(item.path, item.body, 6000);
   } catch (e) {
     if (Date.now() - pcErrorAt > 3000) toast(e.message, true);
     pcErrorAt = Date.now();

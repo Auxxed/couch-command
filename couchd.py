@@ -3768,7 +3768,7 @@ MPRIS_ID = re.compile(r"[A-Za-z0-9_.\-]{1,160}")
 MEDIA_ACTIONS = {"playpause": "PlayPause", "play": "Play", "pause": "Pause", "next": "Next", "previous": "Previous"}
 ART_MAX = 6 << 20
 _media_lock = threading.Lock()
-_media = {"at": 0.0, "players": [], "art": {}}
+_media = {"at": 0.0, "players": [], "art": {}, "stuck": {}}
 
 
 def _bus(*args, timeout=3):
@@ -3804,11 +3804,17 @@ def _art_key(url):
 
 
 def media_player(name):
+    # Phones wait for this answer, so a player that hangs gets a second, and then a rest.
+    if _media["stuck"].get(name, 0) > time.monotonic():
+        return None
     got = _bus("call", name, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "GetAll", "s",
-               f"{MPRIS}.Player")
+               f"{MPRIS}.Player", timeout=1)
     try:
         p = _plain(got["data"][0])
     except (TypeError, KeyError, IndexError):
+        with _media_lock:
+            _media["stuck"] = {n: t for n, t in _media["stuck"].items() if t > time.monotonic()}
+            _media["stuck"][name] = time.monotonic() + 10
         return None
     meta = p.get("Metadata") if isinstance(p.get("Metadata"), dict) else {}
     artist = meta.get("xesam:artist")
@@ -3816,7 +3822,7 @@ def media_player(name):
     title = str(meta.get("xesam:title") or "")
     if not title and p.get("PlaybackStatus") != "Playing":
         return None  # a browser tab that once had a video
-    identity = _bus("get-property", name, "/org/mpris/MediaPlayer2", MPRIS, "Identity")
+    identity = _bus("get-property", name, "/org/mpris/MediaPlayer2", MPRIS, "Identity", timeout=1)
     length, pos = (_num(v) or 0 for v in (meta.get("mpris:length"), p.get("Position")))
     app = str(_plain(identity) or name.split(".")[3])[:40]
     return {"id": name[len(MPRIS) + 1:], "app": "Firefox" if app.lower() == "mozilla firefox" else app,
@@ -3832,7 +3838,7 @@ def media_players(max_age=1.0):
     with _media_lock:
         if time.monotonic() - _media["at"] < max_age:
             return list(_media["players"])
-    listed = _bus("list")
+    listed = _bus("list", timeout=1)
     names = [n["name"] for n in listed if isinstance(n, dict) and str(n.get("name", "")).startswith(MPRIS + ".")
              and MPRIS_ID.fullmatch(n["name"]) and not n["name"].endswith(".playerctld")] \
         if isinstance(listed, list) else []

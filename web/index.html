@@ -17,6 +17,7 @@
   <script src="/boot.js"></script>
   <link rel="stylesheet" href="/style.css">
   <script src="/screen_proto.js" defer></script>
+  <script src="/lane.js" defer></script>
   <script src="/core.js" defer></script>
   <script src="/remote.js" defer></script>
   <script src="/scenes.js" defer></script>
@@ -437,13 +438,14 @@
       <button data-tab="pc"><svg class="i" aria-hidden="true"><use href="/icons.svg#pc"/></svg><span>PC</span></button>
       <button data-tab="more"><svg class="i" aria-hidden="true"><use href="/icons.svg#more"/></svg><span>More</span></button>
     </nav>
-
-    <div class="away" id="away" hidden>
-      <div class="tvset off"><div class="tv-face"><div class="tv-text"><p class="tv-src">No signal</p><h1 class="tv-title" id="away-title">Can't reach the PC</h1></div></div><i class="tv-led"></i></div>
-      <p>It may be asleep, or this phone may be on another network. This screen comes back by itself.</p>
-      <button class="primary" id="btn-retry">Try now</button>
-    </div>
   </section>
+
+  <!-- Over everything, sheets and sign-in included -->
+  <div class="away" id="away" hidden>
+    <div class="tvset off"><div class="tv-face"><div class="tv-text"><p class="tv-src">No signal</p><h1 class="tv-title" id="away-title">Can't reach the PC</h1></div></div><i class="tv-led"></i></div>
+    <p>It may be asleep, or this phone may be on another network. This screen comes back by itself.</p>
+    <button class="primary" id="btn-retry">Try now</button>
+  </div>
 
   <!-- Sheets -->
   <div class="scrim" id="gn-sheet" hidden>
