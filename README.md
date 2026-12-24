@@ -106,7 +106,8 @@ State lives in `$XDG_STATE_HOME/couch-command/config.json` (mode `0600`).
 - `pc_input`, `streamer_input`, `ps5_input`: HDMI input ids such as `HDMI_1` or `HDMI_2`. The PS5 input is filled in over HDMI-CEC when the TV names it.
 - `game_night`: `"stream"` (Sunshine to Moonlight) or `"hdmi"` (direct cable).
 - `roku_host`, `bedroom_input`: optional bedroom Roku TV and Google TV box. The box is found again by SSDP serial if its IP changes.
-- `claude_dir`, `claude_mode`, `gemini_name`: settings for the optional Agents tab.
+- `claude_dir`, `claude_mode`, `gemini_name`: settings for the optional Agents part of More.
+- `agent_switches`: `false` hides the Claude and Gemini Remote Control switches and keeps the usage meters. Default `true`.
 
 Environment variables, if the defaults do not match the machine:
 

@@ -2361,6 +2361,16 @@ class Agents(WebCase):
             json.dump({"id": agent_id, "name": agent_id.title(), "ready": True,
                        "updatedAt": "2026-11-29T07:00:00+00:00"} | rec, f)
 
+    def test_switches_can_be_hidden_and_usage_stays(self):
+        have, couchd._have = couchd._have, lambda *names: True
+        try:
+            cfg = couchd.load_config()
+            self.assertEqual(couchd.capabilities(cfg)["agents"], {"claude": True, "gemini": True, "usage": True})
+            self.assertEqual(couchd.capabilities(cfg | {"agent_switches": False})["agents"],
+                             {"claude": False, "gemini": False, "usage": True})
+        finally:
+            couchd._have = have
+
     def test_usage_ready_agents_claude_first_and_no_repeats(self):
         weekly = {"label": "Weekly", "title": "Shared Weekly", "percent": 0.18, "resetsAt": "2026-12-03T16:56:06Z"}
         self.record("grok", limits=[weekly, {"label": "Chat", "percent": 0.11, "resetsAt": ""}])

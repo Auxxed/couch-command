@@ -93,6 +93,9 @@ DEFAULTS = {"pc_input": "HDMI_2", "streamer_input": "HDMI_1", "ps5_input": "",
             # Agents tab: where Claude Code Remote Control runs, its permission mode (the same
             # one `omarchy agent` starts Claude with at the desk), and optional Gemini instance name.
             "claude_dir": "~/Work", "claude_mode": "auto", "gemini_name": "",
+            # False hides the Remote Control switches (if you use something else, such as T3 Code)
+            # and keeps the usage meters.
+            "agent_switches": True,
             # What the phone calls the two rooms, and what drives the main TV: "auto" (the TV Remote
             # plugin when it's installed), "roku", "android" (Android TV or Fire TV over adb) or "none".
             "living_name": "Living room", "bedroom_name": "Bedroom", "tv_driver": "auto", "tv_host": ""}
@@ -4953,6 +4956,8 @@ def capabilities(cfg):
     night = {"living": driver == "plugin" and (stream or cfg.get("game_night") == "hdmi"),
              "bedroom": bool(onn_host()) and stream}
     hypr = bool(shutil.which("hyprctl"))
+    claude, gemini = _have("claude"), _have("agy")
+    switches = cfg.get("agent_switches") is not False
     return {"version": VERSION, "host": socket.gethostname().split(".")[0],
             "tv": driver != "none", "features": list(TV_FEATURES[driver]), "bedroom": bedroom,
             "names": {"living": cfg["living_name"], "bedroom": cfg["bedroom_name"]},
@@ -4963,7 +4968,8 @@ def capabilities(cfg):
             "media": bool(shutil.which("busctl")), "sound": bool(shutil.which("pactl")),
             "clipboard": can_clipboard(), "peak": os.path.exists(PEAK_SOCKET),
             "lights": os.path.isdir(LIGHTS_PLUGIN),
-            "agents": {"claude": _have("claude"), "gemini": _have("agy")}}
+            "agents": {"claude": switches and claude, "gemini": switches and gemini,
+                       "usage": claude or gemini}}
 
 
 def save_settings(data):

@@ -62,12 +62,15 @@ function renderUsage(list) {
 }
 
 async function loadAgents() {
-  $("#agents-box").hidden = !(caps.agents.claude || caps.agents.gemini);
-  if ($("#agents-box").hidden) return;
+  const box = $("#agents-box"), switches = caps.agents.claude || caps.agents.gemini;
+  $("#agents-hint").hidden = !switches;
+  if (!switches && !caps.agents.usage) { box.hidden = true; return; }
+  if (switches) box.hidden = false;
   try {
     const r = await api("/api/agents");
     for (const who of ["claude", "gemini"]) if (!agentBusy[who]) drawAgent(who, r[who] || {});
     renderUsage(r.usage || []);
+    box.hidden = !switches && !(r.usage || []).length;
   } catch (e) { toast(e.message, true); }
 }
 setInterval(() => { if (tab === "more" && !document.hidden && !signedOut()) loadAgents(); }, 30000);

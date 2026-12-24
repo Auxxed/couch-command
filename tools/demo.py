@@ -335,11 +335,11 @@ def capabilities(cfg):
     caps = {**CAPS(cfg), "host": "den", "input": True, "screen": True, "media": True, "sound": True, "clipboard": True}
     if PLAIN:
         return {**caps, "tv": False, "features": [], "bedroom": False, "night": {"living": False, "bedroom": False},
-                "party": False, "peak": False, "lights": False, "agents": {"claude": False, "gemini": False}}
+                "party": False, "peak": False, "lights": False, "agents": {"claude": False, "gemini": False, "usage": False}}
     return {**caps, "tv": True, "features": list(c.TV_FEATURES["plugin"]), "bedroom": True, "peak": "--peak" in ARGS,
             "setup": {"driver": "auto", "using": "plugin", "host": "", "plugin": True},
             "night": {"living": True, "bedroom": True}, "party": False, "lights": True,
-            "agents": {"claude": True, "gemini": False}}
+            "agents": {"claude": True, "gemini": False, "usage": True}}
 
 
 def main():
